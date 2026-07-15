@@ -881,13 +881,27 @@ _peers_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer user_data)
             }
 
             changed = TRUE;
-            if (peer_data->ep_resolv.sockaddr.sa.sa_family == AF_UNSPEC)
+            if (peer_data->ep_resolv.sockaddr.sa.sa_family == AF_UNSPEC) {
+                _LOGT(LOGD_DEVICE,
+                      "wireguard-peer[%s]:   result: %s (accepted, first)",
+                      nm_wireguard_peer_get_public_key(peer_data->peer),
+                      nm_sock_addr_union_to_string(s, s_sockaddr, sizeof(s_sockaddr)));
                 break;
+            }
 
             if (nm_sock_addr_union_cmp(&peer_data->ep_resolv.sockaddr, s) == 0) {
+                _LOGT(LOGD_DEVICE,
+                      "wireguard-peer[%s]:   result: %s (matches existing, keeping)",
+                      nm_wireguard_peer_get_public_key(peer_data->peer),
+                      nm_sock_addr_union_to_string(s, s_sockaddr, sizeof(s_sockaddr)));
                 changed = FALSE;
                 break;
             }
+
+            _LOGT(LOGD_DEVICE,
+                  "wireguard-peer[%s]:   result: %s (candidate, checking more)",
+                  nm_wireguard_peer_get_public_key(peer_data->peer),
+                  nm_sock_addr_union_to_string(s, s_sockaddr, sizeof(s_sockaddr)));
         }
 
         g_list_free(usable);
@@ -901,8 +915,16 @@ _peers_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer user_data)
          * a possibly good IP address, since WireGuard supports automatic roaming
          * anyway. Either the IP address is still good (and we would wrongly
          * reject it), or it isn't -- in which case it does not hurt much. */
-    } else if (changed)
+    } else if (changed) {
+        _LOGT(LOGD_DEVICE,
+              "wireguard-peer[%s]: endpoint changed: %s -> %s",
+              nm_wireguard_peer_get_public_key(peer_data->peer),
+              nm_sock_addr_union_to_string(&peer_data->ep_resolv.sockaddr,
+                                           s_sockaddr,
+                                           sizeof(s_sockaddr)),
+              nm_sock_addr_union_to_string(&sockaddr, s_retry, sizeof(s_retry)));
         peer_data->ep_resolv.sockaddr = sockaddr;
+    }
 
     if (resolv_error || peer_data->ep_resolv.sockaddr.sa.sa_family == AF_UNSPEC) {
         /* while it technically did not fail, something is probably odd. Retry frequently to
