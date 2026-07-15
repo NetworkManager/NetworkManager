@@ -42,10 +42,11 @@
 
 /* TODO: honor the TTL of DNS to determine when to retry resolving endpoints. */
 
-/* TODO: when we get multiple IP addresses when resolving a peer endpoint. We currently
- *   just take the first from GAI. We should only accept AAAA/IPv6 if we also have a suitable
- *   IPv6 address. The problem is, that we have to recheck that when IP addressing on other
- *   interfaces changes. This makes it almost too cumbersome to implement. */
+/* When resolving a peer endpoint we get multiple IP addresses. We only consider addresses
+ * that the kernel routes through an interface other than the WireGuard device, to avoid
+ * picking an address that is only reachable through the tunnel itself. If there is no
+ * such address, we consider all of them. We don't re-check when routes change; the check
+ * is done at resolution time only. */
 
 /*****************************************************************************/
 
@@ -724,6 +725,35 @@ _peers_retry_in_msec(PeerData *peer_data, gboolean after_failure)
     return NM_MIN(RETRY_IN_MSEC_MAX, (1l << peer_data->ep_resolv.resolv_fail_count) * 500);
 }
 
+/* Check whether the kernel routes @addr through an interface other than @self.
+ * Do the lookup with the fwmark of the device, like the kernel does for the
+ * encrypted packets. Otherwise, with policy routing (auto-default-route) we
+ * would get the route through the tunnel. */
+static gboolean
+_peers_resolve_addr_is_usable(NMDeviceWireGuard *self, int addr_family, gconstpointer addr)
+{
+    NMDeviceWireGuardPrivate *priv  = NM_DEVICE_WIREGUARD_GET_PRIVATE(self);
+    nm_auto_nmpobj NMPObject *route = NULL;
+    const NMPlatformIPRoute  *r;
+
+    if (nm_platform_ip_route_get(nm_device_get_platform(NM_DEVICE(self)),
+                                 addr_family,
+                                 addr,
+                                 priv->lnk_curr.fwmark,
+                                 0,
+                                 &route)
+        < 0)
+        return FALSE;
+
+    r = NMP_OBJECT_CAST_IP_ROUTE(route);
+
+    /* Older kernels don't fail the lookup for IPv6, but return an unreachable route. */
+    if (nm_platform_route_type_is_nodev(nm_platform_route_type_uncoerce(r->type_coerced)))
+        return FALSE;
+
+    return r->ifindex != nm_device_get_ip_ifindex(NM_DEVICE(self));
+}
+
 static void
 _peers_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer user_data)
 {
@@ -781,9 +811,44 @@ _peers_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer user_data)
     changed  = FALSE;
 
     if (!resolv_error) {
+        GList *usable = NULL;
         GList *iter;
 
         for (iter = list; iter; iter = iter->next) {
+            GInetAddress *a = iter->data;
+            int           addr_family;
+
+            switch (g_inet_address_get_family(a)) {
+            case G_SOCKET_FAMILY_IPV4:
+                addr_family = AF_INET;
+                break;
+            case G_SOCKET_FAMILY_IPV6:
+                addr_family = AF_INET6;
+                break;
+            default:
+                continue;
+            }
+
+            if (!_peers_resolve_addr_is_usable(self, addr_family, g_inet_address_to_bytes(a))) {
+                _LOGT(LOGD_DEVICE,
+                      "wireguard-peer[%s]:   result: %s (no route outside the tunnel, skipped)",
+                      nm_wireguard_peer_get_public_key(peer_data->peer),
+                      nm_inet_ntop(addr_family, g_inet_address_to_bytes(a), s_sockaddr));
+                continue;
+            }
+
+            usable = g_list_prepend(usable, a);
+        }
+        usable = g_list_reverse(usable);
+
+        if (!usable) {
+            /* Don't leave the peer without endpoint. Consider all results. */
+            _LOGT(LOGD_DEVICE,
+                  "wireguard-peer[%s]: no result routable outside the tunnel, considering all",
+                  nm_wireguard_peer_get_public_key(peer_data->peer));
+        }
+
+        for (iter = usable ?: list; iter; iter = iter->next) {
             GInetAddress    *a = iter->data;
             NMSockAddrUnion  sockaddr_tmp;
             NMSockAddrUnion *s;
@@ -825,6 +890,7 @@ _peers_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer user_data)
             }
         }
 
+        g_list_free(usable);
         g_list_free_full(list, g_object_unref);
     }
 
