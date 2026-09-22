@@ -18,6 +18,7 @@ Overview of changes since NetworkManager-1.58.1
 * Fix an out-of-bounds write in the Azure provider of nm-cloud-setup,
   that a malicious or spoofed metadata server could trigger with an
   invalid IP address index.
+* Fix lax permissions on newly mirrored IWD profiles.
 
 ===============================================
 NetworkManager-1.58.1
