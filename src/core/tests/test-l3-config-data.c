@@ -3,6 +3,9 @@
 #include "src/core/nm-default-daemon.h"
 
 #include "nm-l3-config-data.h"
+
+#include <linux/rtnetlink.h>
+
 #include "nm-test-utils-core.h"
 
 /*****************************************************************************/
@@ -684,6 +687,230 @@ test_l3cd_clone_nexthops(void)
     g_assert_cmpint(nm_l3_config_data_cmp_full(a, b, NM_L3_CONFIG_CMP_FLAGS_ALL), ==, 0);
 }
 
+static void
+_l3cd_add_default_route(NML3ConfigData *l3cd, int addr_family, guint32 table)
+{
+    NMPlatformIPXRoute route = {
+        .rx =
+            {
+                .ifindex       = 1,
+                .rt_source     = NM_IP_CONFIG_SOURCE_USER,
+                .table_coerced = nm_platform_route_table_coerce(table),
+                .metric        = 50,
+            },
+    };
+
+    nm_l3_config_data_add_route(l3cd, addr_family, NULL, &route.rx);
+}
+
+static gboolean
+_l3cd_dns_hash_equal(const NML3ConfigData *a, const NML3ConfigData *b, int addr_family)
+{
+    nm_auto_free_checksum GChecksum *sum_a = g_checksum_new(G_CHECKSUM_SHA256);
+    nm_auto_free_checksum GChecksum *sum_b = g_checksum_new(G_CHECKSUM_SHA256);
+
+    nm_l3_config_data_hash_dns(a, sum_a, addr_family, NM_DNS_IP_CONFIG_TYPE_VPN, FALSE);
+    nm_l3_config_data_hash_dns(b, sum_b, addr_family, NM_DNS_IP_CONFIG_TYPE_VPN, FALSE);
+    return nm_streq(g_checksum_get_string(sum_a), g_checksum_get_string(sum_b));
+}
+
+static void
+test_l3cd_dns_default_route(gconstpointer test_data)
+{
+    nm_auto_unref_dedup_multi_index NMDedupMultiIndex *multi_idx   = nm_dedup_multi_index_new();
+    nm_auto_unref_l3cd_init NML3ConfigData            *base        = NULL;
+    nm_auto_unref_l3cd_init NML3ConfigData            *hinted      = NULL;
+    nm_auto_unref_l3cd_init NML3ConfigData            *clone       = NULL;
+    nm_auto_unref_l3cd_init NML3ConfigData            *main_route  = NULL;
+    const int                                          addr_family = GPOINTER_TO_INT(test_data);
+    const int other_family = addr_family == AF_INET ? AF_INET6 : AF_INET;
+
+    base = nm_l3_config_data_new(multi_idx, 1, NM_IP_CONFIG_SOURCE_USER);
+    _l3cd_add_default_route(base, addr_family, 51820);
+    nm_l3_config_data_add_nameserver(base, AF_INET, "192.0.2.53");
+    nm_l3_config_data_add_nameserver(base, AF_INET6, "2001:db8::53");
+    nm_l3_config_data_add_search(base, AF_INET, "example.test");
+    nm_l3_config_data_add_search(base, AF_INET6, "example.test");
+    nm_l3_config_data_seal(base);
+
+    g_assert(!nm_l3_config_data_get_best_default_route(base, addr_family));
+    g_assert(!nm_l3_config_data_has_dns_default_route(base, addr_family));
+
+    hinted = nm_l3_config_data_new_clone(base, 0);
+    nm_l3_config_data_set_dns_default_route_hint(hinted, addr_family, TRUE);
+    nm_l3_config_data_seal(hinted);
+    g_assert(nm_l3_config_data_has_dns_default_route(hinted, addr_family));
+    g_assert(!nm_l3_config_data_has_dns_default_route(hinted, other_family));
+    g_assert(!nm_l3_config_data_get_best_default_route(hinted, addr_family));
+    g_assert_cmpint(nm_l3_config_data_cmp_full(base, hinted, NM_L3_CONFIG_CMP_FLAGS_DNS), !=, 0);
+    g_assert_cmpint(nm_l3_config_data_cmp_full(base, hinted, NM_L3_CONFIG_CMP_FLAGS_ROUTES), ==, 0);
+    g_assert(!_l3cd_dns_hash_equal(base, hinted, addr_family));
+    g_assert(_l3cd_dns_hash_equal(base, hinted, other_family));
+
+    clone = nm_l3_config_data_new_clone(hinted, 0);
+    g_assert(nm_l3_config_data_equal(hinted, clone));
+    g_assert(nm_l3_config_data_get_dns_default_route_hint(clone, addr_family));
+    g_assert(!nm_l3_config_data_get_dns_default_route_hint(clone, other_family));
+    nm_l3_config_data_set_dns_default_route_hint(clone, addr_family, FALSE);
+    nm_l3_config_data_seal(clone);
+    g_assert(nm_l3_config_data_equal(base, clone));
+    g_assert(_l3cd_dns_hash_equal(base, clone, addr_family));
+
+    main_route = nm_l3_config_data_new_clone(base, 0);
+    _l3cd_add_default_route(main_route, addr_family, 254);
+    nm_l3_config_data_seal(main_route);
+    g_assert(nm_l3_config_data_get_best_default_route(main_route, addr_family));
+    g_assert(!nm_l3_config_data_get_dns_default_route_hint(main_route, addr_family));
+    g_assert(nm_l3_config_data_has_dns_default_route(main_route, addr_family));
+    g_assert(!_l3cd_dns_hash_equal(base, main_route, addr_family));
+    g_assert(_l3cd_dns_hash_equal(hinted, main_route, addr_family));
+}
+
+static void
+test_l3cd_dns_default_route_merge(gconstpointer test_data)
+{
+    static const struct {
+        NML3ConfigMergeFlags flags;
+        gboolean             ignore_no_default;
+        gboolean             expected;
+    } cases[] = {
+        {NM_L3_CONFIG_MERGE_FLAGS_NONE, FALSE, TRUE},
+        {NM_L3_CONFIG_MERGE_FLAGS_NO_DNS, FALSE, TRUE},
+        {NM_L3_CONFIG_MERGE_FLAGS_NO_ROUTES, FALSE, FALSE},
+        {NM_L3_CONFIG_MERGE_FLAGS_NO_DEFAULT_ROUTES, FALSE, FALSE},
+        {NM_L3_CONFIG_MERGE_FLAGS_NO_DEFAULT_ROUTES, TRUE, TRUE},
+        {NM_L3_CONFIG_MERGE_FLAGS_NO_ROUTES, TRUE, FALSE},
+    };
+    nm_auto_unref_dedup_multi_index NMDedupMultiIndex *multi_idx   = nm_dedup_multi_index_new();
+    nm_auto_unref_l3cd_init NML3ConfigData            *dns         = NULL;
+    nm_auto_unref_l3cd_init NML3ConfigData            *routes      = NULL;
+    const int                                          addr_family = GPOINTER_TO_INT(test_data);
+    guint                                              i;
+
+    dns    = nm_l3_config_data_new(multi_idx, 1, NM_IP_CONFIG_SOURCE_USER);
+    routes = nm_l3_config_data_new(multi_idx, 1, NM_IP_CONFIG_SOURCE_USER);
+    _l3cd_add_default_route(routes, addr_family, 51820);
+    nm_l3_config_data_set_dns_default_route_hint(routes, addr_family, TRUE);
+    nm_l3_config_data_seal(routes);
+    g_assert(_l3cd_dns_hash_equal(dns, routes, addr_family));
+
+    nm_l3_config_data_add_nameserver(dns,
+                                     addr_family,
+                                     addr_family == AF_INET ? "192.0.2.53" : "2001:db8::53");
+    nm_l3_config_data_add_search(dns, addr_family, "example.test");
+    nm_l3_config_data_set_dns_priority(dns, addr_family, 50);
+    nm_l3_config_data_seal(dns);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        nm_auto_unref_l3cd_init NML3ConfigData *source = nm_l3_config_data_new_clone(routes, 0);
+        nm_auto_unref_l3cd_init NML3ConfigData *merged = nm_l3_config_data_new_clone(dns, 0);
+
+        if (cases[i].ignore_no_default)
+            nm_l3_config_data_set_flags(source,
+                                        NM_L3_CONFIG_DAT_FLAGS_IGNORE_MERGE_NO_DEFAULT_ROUTES);
+        nm_l3_config_data_seal(source);
+        nm_l3_config_data_merge(merged, source, cases[i].flags, NULL, NULL, NULL, NULL, NULL, NULL);
+        nm_l3_config_data_seal(merged);
+
+        g_assert_cmpint(nm_l3_config_data_get_dns_default_route_hint(merged, addr_family),
+                        ==,
+                        cases[i].expected);
+        g_assert_cmpint(nm_l3_config_data_has_dns_default_route(merged, addr_family),
+                        ==,
+                        cases[i].expected);
+        g_assert_cmpuint(nm_l3_config_data_get_num_routes(merged, addr_family),
+                         ==,
+                         cases[i].expected);
+        g_assert(!nm_l3_config_data_get_best_default_route(merged, addr_family));
+        g_assert_cmpint(_l3cd_dns_hash_equal(dns, merged, addr_family), ==, !cases[i].expected);
+    }
+}
+
+static gboolean
+_l3cd_merge_filter_table(const NML3ConfigData      *l3cd,
+                         const NMPObject           *obj,
+                         NML3ConfigMergeHookResult *result,
+                         gpointer                   user_data)
+{
+    return NMP_OBJECT_CAST_IP_ROUTE(obj)->table_coerced
+           == nm_platform_route_table_coerce(GPOINTER_TO_UINT(user_data));
+}
+
+static void
+test_l3cd_dns_default_route_merge_guards(gconstpointer test_data)
+{
+    nm_auto_unref_dedup_multi_index NMDedupMultiIndex *multi_idx   = nm_dedup_multi_index_new();
+    nm_auto_unref_l3cd_init NML3ConfigData            *routes      = NULL;
+    nm_auto_unref_l3cd_init NML3ConfigData            *merged      = NULL;
+    const int                                          addr_family = GPOINTER_TO_INT(test_data);
+    const int other_family = addr_family == AF_INET ? AF_INET6 : AF_INET;
+    guint     i;
+
+    routes = nm_l3_config_data_new(multi_idx, 1, NM_IP_CONFIG_SOURCE_USER);
+    _l3cd_add_default_route(routes, addr_family, 51820);
+    _l3cd_add_default_route(routes, other_family, 51820);
+    nm_l3_config_data_set_dns_default_route_hint(routes, addr_family, TRUE);
+    nm_l3_config_data_seal(routes);
+
+    merged = nm_l3_config_data_new(multi_idx, 1, NM_IP_CONFIG_SOURCE_USER);
+    nm_l3_config_data_merge(merged,
+                            routes,
+                            NM_L3_CONFIG_MERGE_FLAGS_NONE,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL,
+                            NULL);
+    nm_l3_config_data_seal(merged);
+    g_assert(nm_l3_config_data_has_dns_default_route(merged, addr_family));
+    g_assert(!nm_l3_config_data_has_dns_default_route(merged, other_family));
+    g_assert_cmpuint(nm_l3_config_data_get_num_routes(merged, addr_family), ==, 1);
+    g_assert_cmpuint(nm_l3_config_data_get_num_routes(merged, other_family), ==, 1);
+
+    for (i = 0; i < 2; i++) {
+        nm_auto_unref_l3cd_init NML3ConfigData *source = nm_l3_config_data_new_clone(routes, 0);
+        NMPlatformIPXRoute                      route  = {
+            .rx =
+                {
+                    .ifindex       = 1,
+                    .rt_source     = NM_IP_CONFIG_SOURCE_USER,
+                    .table_coerced = nm_platform_route_table_coerce(51821),
+                    .metric        = 50,
+                    .type_coerced =
+                        nm_platform_route_type_coerce(i == 0 ? RTN_BLACKHOLE : RTN_UNICAST),
+                },
+        };
+
+        if (i == 1) {
+            route.rx.plen = addr_family == AF_INET ? 24 : 64;
+            if (addr_family == AF_INET)
+                route.r4.network = nmtst_inet4_from_string("192.0.2.0");
+            else
+                route.r6.network = nmtst_inet6_from_string("2001:db8::");
+        }
+        nm_l3_config_data_add_route(source, addr_family, NULL, &route.rx);
+        nm_l3_config_data_seal(source);
+
+        nm_clear_l3cd(&merged);
+        merged = nm_l3_config_data_new(multi_idx, 1, NM_IP_CONFIG_SOURCE_USER);
+        nm_l3_config_data_merge(merged,
+                                source,
+                                NM_L3_CONFIG_MERGE_FLAGS_NONE,
+                                NULL,
+                                NULL,
+                                NULL,
+                                NULL,
+                                _l3cd_merge_filter_table,
+                                GUINT_TO_POINTER(51821));
+        nm_l3_config_data_seal(merged);
+        g_assert_cmpuint(nm_l3_config_data_get_num_routes(merged, addr_family), ==, 1);
+        g_assert_cmpuint(nm_l3_config_data_get_num_routes(merged, other_family), ==, 0);
+        g_assert(!nm_l3_config_data_get_dns_default_route_hint(merged, addr_family));
+        g_assert(!nm_l3_config_data_has_dns_default_route(merged, addr_family));
+    }
+}
+
 /*****************************************************************************/
 
 NMTST_DEFINE();
@@ -702,6 +929,24 @@ main(int argc, char **argv)
     g_test_add_func("/l3cd/clone_nexthops", test_l3cd_clone_nexthops);
     g_test_add_func("/l3cd/merge_nexthops_ifindex", test_l3cd_merge_nexthops_ifindex);
     g_test_add_func("/l3cd/cmp_nexthops", test_l3cd_cmp_nexthops);
+    g_test_add_data_func("/l3cd/dns_default_route/ipv4",
+                         GINT_TO_POINTER(AF_INET),
+                         test_l3cd_dns_default_route);
+    g_test_add_data_func("/l3cd/dns_default_route/ipv6",
+                         GINT_TO_POINTER(AF_INET6),
+                         test_l3cd_dns_default_route);
+    g_test_add_data_func("/l3cd/dns_default_route_merge/ipv4",
+                         GINT_TO_POINTER(AF_INET),
+                         test_l3cd_dns_default_route_merge);
+    g_test_add_data_func("/l3cd/dns_default_route_merge/ipv6",
+                         GINT_TO_POINTER(AF_INET6),
+                         test_l3cd_dns_default_route_merge);
+    g_test_add_data_func("/l3cd/dns_default_route_merge_guards/ipv4",
+                         GINT_TO_POINTER(AF_INET),
+                         test_l3cd_dns_default_route_merge_guards);
+    g_test_add_data_func("/l3cd/dns_default_route_merge_guards/ipv6",
+                         GINT_TO_POINTER(AF_INET6),
+                         test_l3cd_dns_default_route_merge_guards);
 
     return g_test_run();
 }

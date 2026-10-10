@@ -481,6 +481,13 @@ nm_l3_config_data_add_route_6(NML3ConfigData *self, const NMPlatformIP6Route *rt
 const NMPObject *nm_l3_config_data_get_best_default_route(const NML3ConfigData *self,
                                                           int                   addr_family);
 
+gboolean nm_l3_config_data_get_dns_default_route_hint(const NML3ConfigData *self, int addr_family);
+
+gboolean
+nm_l3_config_data_set_dns_default_route_hint(NML3ConfigData *self, int addr_family, gboolean value);
+
+gboolean nm_l3_config_data_has_dns_default_route(const NML3ConfigData *self, int addr_family);
+
 NMSettingConnectionMdns nm_l3_config_data_get_mdns(const NML3ConfigData *self);
 
 gboolean nm_l3_config_data_set_mdns(NML3ConfigData *self, NMSettingConnectionMdns mdns);

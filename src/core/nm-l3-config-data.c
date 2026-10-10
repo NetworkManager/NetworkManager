@@ -193,6 +193,9 @@ struct _NML3ConfigData {
     bool routed_dns_4 : 1;
     bool routed_dns_6 : 1;
 
+    bool dns_default_route_hint_4 : 1;
+    bool dns_default_route_hint_6 : 1;
+
     bool pref64_valid : 1;
 };
 
@@ -517,6 +520,9 @@ nm_l3_config_data_log(const NML3ConfigData *self,
                nm_utils_addr_family_to_char(addr_family),
                self->dns_priority_x[IS_IPv4]);
         }
+
+        if (nm_l3_config_data_get_dns_default_route_hint(self, addr_family))
+            _L("dns-default-route-hint%c: yes", nm_utils_addr_family_to_char(addr_family));
 
         for (i = 0; i < nm_g_ptr_array_len(self->nameservers_x[IS_IPv4]); i++) {
             _L("nameserver%c[%u]: %s",
@@ -1520,6 +1526,42 @@ nm_l3_config_data_get_best_default_route(const NML3ConfigData *self, int addr_fa
         return self->best_default_route_4 ?: self->best_default_route_6;
     }
     return nm_assert_unreachable_val(NULL);
+}
+
+gboolean
+nm_l3_config_data_get_dns_default_route_hint(const NML3ConfigData *self, int addr_family)
+{
+    nm_assert(_NM_IS_L3_CONFIG_DATA(self, TRUE));
+    nm_assert_addr_family(addr_family);
+
+    return NM_IS_IPv4(addr_family) ? self->dns_default_route_hint_4
+                                   : self->dns_default_route_hint_6;
+}
+
+/* TRUE requires a unicast default route for this family before sealing.
+ * All such routes must be usable by unmarked DNS traffic under the policy rules. */
+gboolean
+nm_l3_config_data_set_dns_default_route_hint(NML3ConfigData *self, int addr_family, gboolean value)
+{
+    nm_assert(_NM_IS_L3_CONFIG_DATA(self, FALSE));
+    nm_assert_addr_family(addr_family);
+
+    value = !!value;
+    if (nm_l3_config_data_get_dns_default_route_hint(self, addr_family) == value)
+        return FALSE;
+
+    if (NM_IS_IPv4(addr_family))
+        self->dns_default_route_hint_4 = value;
+    else
+        self->dns_default_route_hint_6 = value;
+    return TRUE;
+}
+
+gboolean
+nm_l3_config_data_has_dns_default_route(const NML3ConfigData *self, int addr_family)
+{
+    return nm_l3_config_data_get_dns_default_route_hint(self, addr_family)
+           || nm_l3_config_data_get_best_default_route(self, addr_family);
 }
 
 /*****************************************************************************/
@@ -2720,6 +2762,10 @@ nm_l3_config_data_cmp_full(const NML3ConfigData *a,
         if (NM_FLAGS_HAS(flags, NM_L3_CONFIG_CMP_FLAGS_DNS)) {
             const NML3ConfigDatFlags FLAG = NM_L3_CONFIG_DAT_FLAGS_HAS_DNS_PRIORITY(IS_IPv4);
 
+            NM_CMP_DIRECT(
+                nm_l3_config_data_get_dns_default_route_hint(a, IS_IPv4 ? AF_INET : AF_INET6),
+                nm_l3_config_data_get_dns_default_route_hint(b, IS_IPv4 ? AF_INET : AF_INET6));
+
             NM_CMP_RETURN(
                 nm_strv_ptrarray_cmp(a->nameservers_x[IS_IPv4], b->nameservers_x[IS_IPv4]));
             NM_CMP_RETURN(nm_strv_ptrarray_cmp(a->domains_x[IS_IPv4], b->domains_x[IS_IPv4]));
@@ -3560,6 +3606,8 @@ nm_l3_config_data_hash_dns(const NML3ConfigData *l3cd,
         g_checksum_update(sum, (const guint8 *) &dns_ip_config_type, sizeof(dns_ip_config_type));
         nm_l3_config_data_get_dns_priority(l3cd, addr_family, &prio);
         g_checksum_update(sum, (const guint8 *) &prio, sizeof(prio));
+        val = nm_l3_config_data_has_dns_default_route(l3cd, addr_family);
+        g_checksum_update(sum, (const guint8 *) &val, sizeof(val));
     }
 
     /* FIXME(ip-config-checksum): the DNS priority should be considered relevant
@@ -3760,6 +3808,12 @@ nm_l3_config_data_merge(NML3ConfigData       *self,
                         g_hash_table_add(nexthop_ids_used, GUINT_TO_POINTER(nhid));
                     }
                 }
+
+                /* The hint describes routing, so NO_DNS must not suppress it. */
+                if (nm_l3_config_data_get_dns_default_route_hint(src, addr_family)
+                    && NM_PLATFORM_IP_ROUTE_IS_DEFAULT(r_src)
+                    && r_src->type_coerced == nm_platform_route_type_coerce(RTN_UNICAST))
+                    nm_l3_config_data_set_dns_default_route_hint(self, addr_family, TRUE);
             }
 
 #undef _ensure_r

@@ -299,7 +299,7 @@ gather_interface_domains(NMDnsConfigIPData *ip_data,
     /* If there has been specified search like "~." then we will not be adding "." and respect
      * users wishes */
     if (!is_default_explicit
-        && nm_l3_config_data_get_best_default_route(ip_data->l3cd, ip_data->addr_family)) {
+        && nm_l3_config_data_has_dns_default_route(ip_data->l3cd, ip_data->addr_family)) {
         g_ptr_array_add(routing_ptr_array, ".");
     }
     g_ptr_array_add(routing_ptr_array, NULL);
