@@ -62,16 +62,32 @@ def str_removesuffix(string, suffix):
 
 
 def syms_from_ver(verfile):
+    # These getters were introduced on main for 1.60.
+    bridge_port_getters = {
+        "nm_setting_bridge_port_get_bpdu_guard",
+        "nm_setting_bridge_port_get_broadcast_flood",
+        "nm_setting_bridge_port_get_fast_leave",
+        "nm_setting_bridge_port_get_isolated",
+        "nm_setting_bridge_port_get_learning",
+        "nm_setting_bridge_port_get_locked",
+        "nm_setting_bridge_port_get_multicast_flood",
+        "nm_setting_bridge_port_get_multicast_to_unicast",
+        "nm_setting_bridge_port_get_neighbor_suppress",
+        "nm_setting_bridge_port_get_neighbor_vlan_suppress",
+        "nm_setting_bridge_port_get_root_block",
+        "nm_setting_bridge_port_get_unicast_flood",
+        "nm_setting_bridge_port_get_vlan_tunnel",
+    }
     c_syms = {}
     for line in open(verfile).readlines():
         line = line.strip()
 
         if line.endswith("{"):
-            line = str_removesuffix(line, " {")
-            m = re.search(r"^libnm_([0-9]+)_([0-9]+)_([0-9]+)$", line)
+            version_node = str_removesuffix(line, " {")
+            m = re.search(r"^libnm_([0-9]+)_([0-9]+)_([0-9]+)$", version_node)
             if not m:
                 continue
-            (major, minor, micro) = m.groups()
+            major, minor, micro = m.groups()
             if int(major) > 1 or int(minor) > 0:
                 if int(micro) > 0:
                     # Snap to next major version. Perhaps not
@@ -87,7 +103,11 @@ def syms_from_ver(verfile):
             and not line.startswith("#")
             and not line == "*;"
         ):
-            c_syms[str_removesuffix(line, ";")] = version
+            symbol = str_removesuffix(line, ";")
+            if version_node == "libnm_1_54_5" and symbol in bridge_port_getters:
+                c_syms[symbol] = "1.60"
+            else:
+                c_syms[symbol] = version
 
     # These are exceptions and we cannot know the version for the symbol so we
     # hardcode it.
