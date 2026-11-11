@@ -135,7 +135,7 @@
         <term><varname>hostname</varname></term>
         <listitem><para>
           The system hostname has been updated.  Use gethostname(2) to retrieve it.
-          The interface name (first argument) is empty and no environment variable is
+          The interface name (first argument) is <literal>"none"</literal> and no environment variable is
           set for this action.
         </para></listitem>
       </varlistentry>
