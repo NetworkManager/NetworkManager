@@ -53,12 +53,18 @@ nm_connectivity_state_to_string(NMConnectivityState state)
 /*****************************************************************************/
 
 typedef struct {
-    guint ref_count;
     char *uri;
     char *host;
     char *port;
-    char *response;
-    guint timeout;
+    char *response; /* NULL means to use ConConfig.response */
+} ConConfigUri;
+
+typedef struct {
+    guint         ref_count;
+    guint         timeout;
+    guint         n_uris;
+    char         *response;
+    ConConfigUri *uris; /* uris[0] is the "uri" from the configuration */
 } ConConfig;
 
 struct _NMConnectivityCheckHandle {
@@ -177,6 +183,8 @@ _con_config_ref(ConConfig *con_config)
 static void
 _con_config_unref(ConConfig *con_config)
 {
+    guint i;
+
     if (!con_config)
         return;
 
@@ -185,18 +193,32 @@ _con_config_unref(ConConfig *con_config)
     if (--con_config->ref_count != 0)
         return;
 
-    g_free(con_config->uri);
-    g_free(con_config->host);
-    g_free(con_config->port);
+    for (i = 0; i < con_config->n_uris; i++) {
+        g_free(con_config->uris[i].uri);
+        g_free(con_config->uris[i].host);
+        g_free(con_config->uris[i].port);
+        g_free(con_config->uris[i].response);
+    }
+    g_free(con_config->uris);
     g_free(con_config->response);
     g_slice_free(ConConfig, con_config);
 }
 
 #if WITH_CONCHECK
-static const char *
-_con_config_get_response(const ConConfig *con_config)
+static const ConConfigUri *
+_concheck_get_uri(const NMConnectivityCheckHandle *cb_data)
 {
-    return con_config->response ?: NM_CONFIG_DEFAULT_CONNECTIVITY_RESPONSE;
+    nm_assert(cb_data->concheck.con_config);
+    nm_assert(cb_data->concheck.con_config->n_uris > 0);
+
+    return &cb_data->concheck.con_config->uris[0];
+}
+
+static const char *
+_concheck_get_response(const NMConnectivityCheckHandle *cb_data)
+{
+    return _concheck_get_uri(cb_data)->response ?: cb_data->concheck.con_config->response
+                                                       ?: NM_CONFIG_DEFAULT_CONNECTIVITY_RESPONSE;
 }
 #endif
 
@@ -379,7 +401,7 @@ _con_curl_check_connectivity(CURLM *mhandle, int sockfd, int ev_bitmask)
             continue;
         }
 
-        response = _con_config_get_response(cb_data->concheck.con_config);
+        response = _concheck_get_response(cb_data);
 
         if (response[0] == '\0'
             && (curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &response_code)
@@ -576,7 +598,7 @@ easy_write_cb(void *buffer, size_t size, size_t nmemb, void *userdata)
         return len;
     }
 
-    response = _con_config_get_response(cb_data->concheck.con_config);
+    response = _concheck_get_response(cb_data);
 
     if (response[0] == '\0') {
         /* no response expected. We are however graceful and accept any
@@ -788,7 +810,7 @@ do_curl_request(NMConnectivityCheckHandle *cb_data, const char *hosts)
         g_warn_if_reached();
     }
 
-    curl_easy_setopt(ehandle, CURLOPT_URL, cb_data->concheck.con_config->uri);
+    curl_easy_setopt(ehandle, CURLOPT_URL, _concheck_get_uri(cb_data)->uri);
     curl_easy_setopt(ehandle, CURLOPT_WRITEFUNCTION, easy_write_cb);
     curl_easy_setopt(ehandle, CURLOPT_WRITEDATA, cb_data);
     curl_easy_setopt(ehandle, CURLOPT_HEADERFUNCTION, easy_header_cb);
@@ -860,8 +882,8 @@ system_resolver_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer u
         if (strbuf_hosts.len == 0) {
             nm_str_buf_append_printf(&strbuf_hosts,
                                      "%s:%s:",
-                                     cb_data->concheck.con_config->host,
-                                     cb_data->concheck.con_config->port ?: "80");
+                                     _concheck_get_uri(cb_data)->host,
+                                     _concheck_get_uri(cb_data)->port ?: "80");
         } else
             nm_str_buf_append_c(&strbuf_hosts, ',');
 
@@ -888,13 +910,13 @@ system_resolver_resolve(NMConnectivityCheckHandle *cb_data)
     gs_unref_object GResolver *resolver = NULL;
 
     _LOG2D("start request to '%s' (try resolving '%s' using system resolver)",
-           cb_data->concheck.con_config->uri,
-           cb_data->concheck.con_config->host);
+           _concheck_get_uri(cb_data)->uri,
+           _concheck_get_uri(cb_data)->host);
 
     resolver = g_resolver_get_default();
 
     g_resolver_lookup_by_name_async(resolver,
-                                    cb_data->concheck.con_config->host,
+                                    _concheck_get_uri(cb_data)->host,
                                     cb_data->concheck.resolve_cancellable,
                                     system_resolver_resolve_cb,
                                     cb_data);
@@ -959,8 +981,8 @@ systemd_resolved_resolve_cb(GObject *object, GAsyncResult *res, gpointer user_da
         if (strbuf_hosts.len == 0) {
             nm_str_buf_append_printf(&strbuf_hosts,
                                      "%s:%s:",
-                                     cb_data->concheck.con_config->host,
-                                     cb_data->concheck.con_config->port ?: "80");
+                                     _concheck_get_uri(cb_data)->host,
+                                     _concheck_get_uri(cb_data)->port ?: "80");
         } else
             nm_str_buf_append_c(&strbuf_hosts, ',');
 
@@ -980,8 +1002,8 @@ static void
 systemd_resolved_resolve(NMConnectivityCheckHandle *cb_data)
 {
     _LOG2D("start request to '%s' (try resolving '%s' using systemd-resolved with ifindex %d)",
-           cb_data->concheck.con_config->uri,
-           cb_data->concheck.con_config->host,
+           _concheck_get_uri(cb_data)->uri,
+           _concheck_get_uri(cb_data)->host,
            cb_data->concheck.resolve_ifindex);
 
     g_dbus_connection_call(cb_data->concheck.dbus_connection,
@@ -991,7 +1013,7 @@ systemd_resolved_resolve(NMConnectivityCheckHandle *cb_data)
                            "ResolveHostname",
                            g_variant_new("(isit)",
                                          (gint32) cb_data->concheck.resolve_ifindex,
-                                         cb_data->concheck.con_config->host,
+                                         _concheck_get_uri(cb_data)->host,
                                          (gint32) cb_data->addr_family,
                                          SD_RESOLVED_DNS),
                            G_VARIANT_TYPE("(a(iiay)st)"),
@@ -1405,7 +1427,7 @@ update_config(NMConnectivity *self, NMConfigData *config_data)
     guint                  new_timeout;
     gboolean               enabled;
     gboolean               changed      = FALSE;
-    const char            *cur_uri      = priv->con_config ? priv->con_config->uri : NULL;
+    const char            *cur_uri      = priv->con_config ? priv->con_config->uris[0].uri : NULL;
     const char            *cur_response = priv->con_config ? priv->con_config->response : NULL;
     const char            *new_response;
     const char            *new_uri;
@@ -1433,23 +1455,32 @@ update_config(NMConnectivity *self, NMConfigData *config_data)
     if (!nm_streq0(new_response, cur_response))
         changed = TRUE;
 
-    if (!priv->con_config || !nm_streq0(new_uri, priv->con_config->uri)
+    if (!priv->con_config || !nm_streq0(new_uri, priv->con_config->uris[0].uri)
         || new_timeout != priv->con_config->timeout
         || !nm_streq0(new_response, priv->con_config->response)) {
+        ConConfig *con_config;
+
         if (!new_host_port) {
-            new_host = priv->con_config ? g_strdup(priv->con_config->host) : NULL;
-            new_port = priv->con_config ? g_strdup(priv->con_config->port) : NULL;
+            new_host = priv->con_config ? g_strdup(priv->con_config->uris[0].host) : NULL;
+            new_port = priv->con_config ? g_strdup(priv->con_config->uris[0].port) : NULL;
         }
-        _con_config_unref(priv->con_config);
-        priv->con_config  = g_slice_new(ConConfig);
-        *priv->con_config = (ConConfig) {
+
+        con_config  = g_slice_new(ConConfig);
+        *con_config = (ConConfig) {
             .ref_count = 1,
-            .uri       = g_strdup(new_uri),
-            .response  = g_strdup(new_response),
-            .host      = g_steal_pointer(&new_host),
-            .port      = g_steal_pointer(&new_port),
             .timeout   = new_timeout,
+            .n_uris    = 1,
+            .response  = g_strdup(new_response),
+            .uris      = g_new(ConConfigUri, 1),
         };
+        con_config->uris[0] = (ConConfigUri) {
+            .uri  = g_strdup(new_uri),
+            .host = g_steal_pointer(&new_host),
+            .port = g_steal_pointer(&new_port),
+        };
+
+        _con_config_unref(priv->con_config);
+        priv->con_config = con_config;
     }
     priv->uri_valid = new_uri_valid;
 
