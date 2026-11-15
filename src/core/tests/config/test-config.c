@@ -170,6 +170,16 @@ test_config_simple(void)
     g_assert_cmpint(nm_config_data_get_connectivity_timeout(nm_config_get_data_orig(config)),
                     ==,
                     42);
+    {
+        const char *const *alternative_uris =
+            nm_config_data_get_connectivity_alternative_uris(nm_config_get_data_orig(config));
+
+        g_assert(alternative_uris);
+        g_assert_cmpint(g_strv_length((char **) alternative_uris), ==, 2);
+        g_assert_cmpstr(alternative_uris[0], ==, "http://example.org/|");
+        g_assert_cmpstr(alternative_uris[1], ==, "http://example.io/|OK");
+        g_assert(alternative_uris[2] == NULL);
+    }
 
     plugins = nm_config_data_get_plugins(nm_config_get_data_orig(config), FALSE);
     g_assert_cmpint(g_strv_length((char **) plugins), ==, 3);
@@ -652,6 +662,17 @@ test_config_confdir(void)
     g_assert_cmpstr(nm_config_data_get_connectivity_uri(nm_config_get_data_orig(config)),
                     ==,
                     "http://example.net");
+    {
+        const char *const *alternative_uris =
+            nm_config_data_get_connectivity_alternative_uris(nm_config_get_data_orig(config));
+
+        g_assert(alternative_uris);
+        g_assert_cmpint(g_strv_length((char **) alternative_uris), ==, 3);
+        g_assert_cmpstr(alternative_uris[0], ==, "http://example.org/|");
+        g_assert_cmpstr(alternative_uris[1], ==, "http://example.io/|OK");
+        g_assert_cmpstr(alternative_uris[2], ==, "http://example.com/|");
+        g_assert(alternative_uris[3] == NULL);
+    }
     g_assert_cmpint(nm_config_data_get_connectivity_interval(nm_config_get_data_orig(config)),
                     ==,
                     100);

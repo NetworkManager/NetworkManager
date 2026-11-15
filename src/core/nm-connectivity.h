@@ -71,4 +71,10 @@ NMConnectivityCheckHandle *nm_connectivity_check_start(NMConnectivity           
 
 void nm_connectivity_check_cancel(NMConnectivityCheckHandle *handle);
 
+gboolean nm_connectivity_parse_uri_entry(const char *entry,
+                                         char      **out_uri,
+                                         char      **out_host,
+                                         char      **out_port,
+                                         char      **out_response);
+
 #endif /* __NETWORKMANAGER_CONNECTIVITY_H__ */

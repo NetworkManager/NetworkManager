@@ -91,8 +91,16 @@ struct _NMConnectivityCheckHandle {
         struct curl_slist *hosts;
 
         GSource *curl_timer;
+        GSource *retry_source;
 
         gsize response_good_cnt;
+
+        /* When the check as a whole times out, in monotonic msec. */
+        gint64 deadline_msec;
+
+        guint uri_idx;
+
+        bool use_systemd_resolved : 1;
     } concheck;
 #endif
 
@@ -168,6 +176,15 @@ NM_DEFINE_SINGLETON_GETTER(NMConnectivity, nm_connectivity_get, NM_TYPE_CONNECTI
 
 /*****************************************************************************/
 
+static void
+_con_config_uri_clear(ConConfigUri *uri)
+{
+    nm_clear_g_free(&uri->uri);
+    nm_clear_g_free(&uri->host);
+    nm_clear_g_free(&uri->port);
+    nm_clear_g_free(&uri->response);
+}
+
 #if WITH_CONCHECK
 static ConConfig *
 _con_config_ref(ConConfig *con_config)
@@ -193,12 +210,8 @@ _con_config_unref(ConConfig *con_config)
     if (--con_config->ref_count != 0)
         return;
 
-    for (i = 0; i < con_config->n_uris; i++) {
-        g_free(con_config->uris[i].uri);
-        g_free(con_config->uris[i].host);
-        g_free(con_config->uris[i].port);
-        g_free(con_config->uris[i].response);
-    }
+    for (i = 0; i < con_config->n_uris; i++)
+        _con_config_uri_clear(&con_config->uris[i]);
     g_free(con_config->uris);
     g_free(con_config->response);
     g_slice_free(ConConfig, con_config);
@@ -209,9 +222,9 @@ static const ConConfigUri *
 _concheck_get_uri(const NMConnectivityCheckHandle *cb_data)
 {
     nm_assert(cb_data->concheck.con_config);
-    nm_assert(cb_data->concheck.con_config->n_uris > 0);
+    nm_assert(cb_data->concheck.uri_idx < cb_data->concheck.con_config->n_uris);
 
-    return &cb_data->concheck.con_config->uris[0];
+    return &cb_data->concheck.con_config->uris[cb_data->concheck.uri_idx];
 }
 
 static const char *
@@ -282,6 +295,7 @@ cb_data_complete(NMConnectivityCheckHandle *cb_data,
 
 #if WITH_CONCHECK
     _concheck_curl_cleanup(cb_data);
+    nm_clear_g_source_inst(&cb_data->concheck.retry_source);
     nm_clear_g_cancellable(&cb_data->concheck.resolve_cancellable);
 #endif
 
@@ -349,6 +363,78 @@ _complete_queued(NMConnectivity *self)
     nm_g_object_unref(self_keep_alive);
 }
 
+static void _concheck_arm_timeout(NMConnectivityCheckHandle *cb_data);
+static void system_resolver_resolve(NMConnectivityCheckHandle *cb_data);
+static void systemd_resolved_resolve(NMConnectivityCheckHandle *cb_data);
+
+static gboolean
+_concheck_retry_cb(gpointer user_data)
+{
+    NMConnectivityCheckHandle *cb_data = user_data;
+
+    nm_clear_g_source_inst(&cb_data->concheck.retry_source);
+    _concheck_curl_cleanup(cb_data);
+
+    /* Make sure that late results of the previous attempt are ignored. */
+    nm_clear_g_cancellable(&cb_data->concheck.resolve_cancellable);
+    cb_data->concheck.resolve_cancellable = g_cancellable_new();
+
+    cb_data->concheck.uri_idx++;
+    cb_data->concheck.response_good_cnt = 0;
+
+    _concheck_arm_timeout(cb_data);
+
+    if (cb_data->concheck.use_systemd_resolved)
+        systemd_resolved_resolve(cb_data);
+    else
+        system_resolver_resolve(cb_data);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* If there is another URI to try, schedule an attempt with it and return
+ * TRUE. Otherwise, the caller must complete the check.
+ *
+ * This can be called from within a libcurl callback, because the
+ * curl handles are only released later, in _concheck_retry_cb(). */
+static gboolean
+_concheck_try_next_uri(NMConnectivityCheckHandle *cb_data, const char *reason)
+{
+    nm_assert(cb_data->completed_state == NM_CONNECTIVITY_UNKNOWN);
+
+    if (cb_data->concheck.uri_idx + 1 >= cb_data->concheck.con_config->n_uris)
+        return FALSE;
+
+    if (!cb_data->concheck.retry_source) {
+        _LOG2D("check of '%s' failed: %s; trying next URI",
+               _concheck_get_uri(cb_data)->uri,
+               reason);
+        cb_data->concheck.retry_source = nm_g_idle_add_source(_concheck_retry_cb, cb_data);
+    }
+    return TRUE;
+}
+
+/* A server that answers with an HTTP error status is most likely broken or
+ * gone, rather than a captive portal. In that case try the next URI, if any.
+ * Status 511 (Network Authentication Required, RFC 6585) is meant to be
+ * sent by captive portals, so it doesn't count. When there is no other URI
+ * to try, the response is evaluated as usual. */
+static gboolean
+_concheck_http_error_try_next_uri(NMConnectivityCheckHandle *cb_data, CURL *ehandle)
+{
+    char reason[64];
+    long response_code;
+
+    if (curl_easy_getinfo(ehandle, CURLINFO_RESPONSE_CODE, &response_code) != CURLE_OK)
+        return FALSE;
+
+    if (response_code < 400 || response_code == 511)
+        return FALSE;
+
+    nm_sprintf_buf(reason, "HTTP status %ld", response_code);
+    return _concheck_try_next_uri(cb_data, reason);
+}
+
 static gboolean
 _con_curl_check_connectivity(CURLM *mhandle, int sockfd, int ev_bitmask)
 {
@@ -392,14 +478,22 @@ _con_curl_check_connectivity(CURLM *mhandle, int sockfd, int ev_bitmask)
         }
 
         if (msg->data.result != CURLE_OK) {
-            cb_data_queue_completed(cb_data,
-                                    NM_CONNECTIVITY_LIMITED,
-                                    NULL,
-                                    g_strdup_printf("check failed: (%d) %s",
-                                                    msg->data.result,
-                                                    curl_easy_strerror(msg->data.result)));
+            gs_free char *log_message = NULL;
+
+            log_message = g_strdup_printf("check failed: (%d) %s",
+                                          msg->data.result,
+                                          curl_easy_strerror(msg->data.result));
+            if (!_concheck_try_next_uri(cb_data, log_message)) {
+                cb_data_queue_completed(cb_data,
+                                        NM_CONNECTIVITY_LIMITED,
+                                        NULL,
+                                        g_steal_pointer(&log_message));
+            }
             continue;
         }
+
+        if (_concheck_http_error_try_next_uri(cb_data, msg->easy_handle))
+            continue;
 
         response = _concheck_get_response(cb_data);
 
@@ -598,6 +692,11 @@ easy_write_cb(void *buffer, size_t size, size_t nmemb, void *userdata)
         return len;
     }
 
+    if (_concheck_http_error_try_next_uri(cb_data, cb_data->concheck.curl_ehandle)) {
+        /* Abort the transfer. The next URI is tried from an idle callback. */
+        return 0;
+    }
+
     response = _concheck_get_response(cb_data);
 
     if (response[0] == '\0') {
@@ -661,6 +760,16 @@ _timeout_cb(gpointer user_data)
     nm_assert(c_list_contains(&NM_CONNECTIVITY_GET_PRIVATE(cb_data->self)->handles_lst_head,
                               &cb_data->handles_lst));
 
+    nm_clear_g_source_inst(&cb_data->timeout_source);
+
+    if (_concheck_try_next_uri(cb_data, "timeout")) {
+        /* Stop the current attempt right away. We are not inside a
+         * libcurl callback, so this is safe. */
+        _concheck_curl_cleanup(cb_data);
+        g_cancellable_cancel(cb_data->concheck.resolve_cancellable);
+        return G_SOURCE_REMOVE;
+    }
+
     cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "timeout");
     return G_SOURCE_REMOVE;
 }
@@ -668,12 +777,26 @@ _timeout_cb(gpointer user_data)
 static void
 _concheck_arm_timeout(NMConnectivityCheckHandle *cb_data)
 {
+    gint64 remaining_msec;
+    gint64 timeout_msec;
+    guint  n_uris_left;
+
+    nm_assert(cb_data->concheck.uri_idx < cb_data->concheck.con_config->n_uris);
+
     /* The timeout also covers name resolution. Otherwise, a resolver that
-     * doesn't answer would leave the check pending indefinitely. */
+     * doesn't answer would leave the check pending indefinitely.
+     *
+     * The timeout limits the check as a whole, not each URI. Every URI gets
+     * an equal share of the time that is left when it is tried. This way an
+     * unreachable URI doesn't take all the time, and the time that a URI
+     * failing early doesn't use goes to the following ones. */
+    n_uris_left    = cb_data->concheck.con_config->n_uris - cb_data->concheck.uri_idx;
+    remaining_msec = cb_data->concheck.deadline_msec - nm_utils_get_monotonic_timestamp_msec();
+    timeout_msec   = NM_MAX(remaining_msec, 0) / n_uris_left;
+
     nm_clear_g_source_inst(&cb_data->timeout_source);
-    cb_data->timeout_source = nm_g_timeout_add_seconds_source(cb_data->concheck.con_config->timeout,
-                                                              _timeout_cb,
-                                                              cb_data);
+    cb_data->timeout_source =
+        nm_g_timeout_add_source(NM_MIN(timeout_msec, (gint64) G_MAXUINT), _timeout_cb, cb_data);
 }
 
 static gboolean
@@ -857,7 +980,8 @@ system_resolver_resolve_cb(GObject *source_object, GAsyncResult *res, gpointer u
 
     if (resolv_error) {
         _LOG2D("failure to resolve name: %s", resolv_error->message);
-        cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
+        if (!_concheck_try_next_uri(cb_data, "resolve-error"))
+            cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
         return;
     }
 
@@ -897,7 +1021,8 @@ next:;
     if (strbuf_hosts.len == 0) {
         _LOG2D("system resolver returned no usable IPv%c addresses",
                nm_utils_addr_family_to_char(cb_data->addr_family));
-        cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
+        if (!_concheck_try_next_uri(cb_data, "resolve-error"))
+            cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
         return;
     }
 
@@ -949,7 +1074,8 @@ systemd_resolved_resolve_cb(GObject *object, GAsyncResult *res, gpointer user_da
 
         dbus_error = g_dbus_error_get_remote_error(error);
         if (nm_streq0(dbus_error, "org.freedesktop.resolve1.NoNameServers")) {
-            cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
+            if (!_concheck_try_next_uri(cb_data, "resolve-error"))
+                cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
             return;
         }
 
@@ -991,7 +1117,8 @@ systemd_resolved_resolve_cb(GObject *object, GAsyncResult *res, gpointer user_da
     if (strbuf_hosts.len == 0) {
         _LOG2D("systemd-resolve returned no usable IPv%c addresses",
                nm_utils_addr_family_to_char(cb_data->addr_family));
-        cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
+        if (!_concheck_try_next_uri(cb_data, "resolve-error"))
+            cb_data_complete(cb_data, NM_CONNECTIVITY_LIMITED, "resolve-error");
         return;
     }
 
@@ -1228,6 +1355,8 @@ nm_connectivity_check_start(NMConnectivity             *self,
 
         cb_data->concheck.resolve_cancellable = g_cancellable_new();
         cb_data->concheck.resolve_ifindex     = ifindex;
+        cb_data->concheck.deadline_msec = nm_utils_get_monotonic_timestamp_msec()
+                                          + ((gint64) cb_data->concheck.con_config->timeout) * 1000;
 
         /* note that we pick up support for systemd-resolved right away when we need it.
          * We don't need to remember the setting, because we can (cheaply) check anew
@@ -1248,6 +1377,8 @@ nm_connectivity_check_start(NMConnectivity             *self,
          * NMDnsSystemdResolved trying to asynchronously start the service, to ensure there
          * is only one attempt to start the service. */
         has_systemd_resolved = !!nm_dns_manager_get_systemd_resolved(nm_dns_manager_get());
+
+        cb_data->concheck.use_systemd_resolved = has_systemd_resolved;
 
         if (has_systemd_resolved) {
             cb_data->concheck.dbus_connection = NM_MAIN_DBUS_CONNECTION_GET;
@@ -1419,8 +1550,49 @@ _uri_parse(const char *uri, char **out_host, char **out_port)
     return TRUE;
 }
 
+/* Parses an entry of "alternative-uris", which is either "URI" or
+ * "URI|RESPONSE". Not static, for unit tests. */
+gboolean
+nm_connectivity_parse_uri_entry(const char *entry,
+                                char      **out_uri,
+                                char      **out_host,
+                                char      **out_port,
+                                char      **out_response)
+{
+    gs_free char *uri  = NULL;
+    gs_free char *host = NULL;
+    gs_free char *port = NULL;
+    const char   *sep;
+
+    g_return_val_if_fail(entry, FALSE);
+
+    sep = strchr(entry, '|');
+    uri = sep ? g_strndup(entry, sep - entry) : g_strdup(entry);
+
+    if (!_uri_parse(uri, &host, &port))
+        return FALSE;
+
+    *out_uri      = g_steal_pointer(&uri);
+    *out_host     = g_steal_pointer(&host);
+    *out_port     = g_steal_pointer(&port);
+    *out_response = sep ? g_strdup(&sep[1]) : NULL;
+    return TRUE;
+}
+
+static gboolean
+_con_config_has_uri(const ConConfig *con_config, const char *uri)
+{
+    guint i;
+
+    for (i = 0; i < con_config->n_uris; i++) {
+        if (nm_streq0(con_config->uris[i].uri, uri))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static void
-update_config(NMConnectivity *self, NMConfigData *config_data)
+update_config(NMConnectivity *self, NMConfigData *config_data, NMConfigData *old_data)
 {
     NMConnectivityPrivate *priv = NM_CONNECTIVITY_GET_PRIVATE(self);
     guint                  interval;
@@ -1429,8 +1601,10 @@ update_config(NMConnectivity *self, NMConfigData *config_data)
     gboolean               changed      = FALSE;
     const char            *cur_uri      = priv->con_config ? priv->con_config->uris[0].uri : NULL;
     const char            *cur_response = priv->con_config ? priv->con_config->response : NULL;
+    const char *const     *new_alternative_uris;
     const char            *new_response;
     const char            *new_uri;
+    gboolean               alternative_uris_changed;
     gboolean               new_uri_valid = priv->uri_valid;
     gboolean               new_host_port = FALSE;
     gs_free char          *new_host      = NULL;
@@ -1455,10 +1629,19 @@ update_config(NMConnectivity *self, NMConfigData *config_data)
     if (!nm_streq0(new_response, cur_response))
         changed = TRUE;
 
+    new_alternative_uris = nm_config_data_get_connectivity_alternative_uris(config_data);
+    alternative_uris_changed =
+        !priv->con_config || !old_data
+        || !nm_strv_equal(nm_config_data_get_connectivity_alternative_uris(old_data),
+                          new_alternative_uris);
+    if (alternative_uris_changed)
+        changed = TRUE;
+
     if (!priv->con_config || !nm_streq0(new_uri, priv->con_config->uris[0].uri)
         || new_timeout != priv->con_config->timeout
-        || !nm_streq0(new_response, priv->con_config->response)) {
+        || !nm_streq0(new_response, priv->con_config->response) || alternative_uris_changed) {
         ConConfig *con_config;
+        guint      i;
 
         if (!new_host_port) {
             new_host = priv->con_config ? g_strdup(priv->con_config->uris[0].host) : NULL;
@@ -1471,13 +1654,34 @@ update_config(NMConnectivity *self, NMConfigData *config_data)
             .timeout   = new_timeout,
             .n_uris    = 1,
             .response  = g_strdup(new_response),
-            .uris      = g_new(ConConfigUri, 1),
+            .uris      = g_new(ConConfigUri, 1 + NM_PTRARRAY_LEN(new_alternative_uris)),
         };
         con_config->uris[0] = (ConConfigUri) {
             .uri  = g_strdup(new_uri),
             .host = g_steal_pointer(&new_host),
             .port = g_steal_pointer(&new_port),
         };
+
+        for (i = 0; new_alternative_uris && new_alternative_uris[i]; i++) {
+            ConConfigUri *uri = &con_config->uris[con_config->n_uris];
+
+            if (!nm_connectivity_parse_uri_entry(new_alternative_uris[i],
+                                                 &uri->uri,
+                                                 &uri->host,
+                                                 &uri->port,
+                                                 &uri->response)) {
+                /* The reason was already logged. */
+                continue;
+            }
+
+            if (_con_config_has_uri(con_config, uri->uri)) {
+                _LOGW("ignoring duplicate URI '%s' for connectivity check", uri->uri);
+                _con_config_uri_clear(uri);
+                continue;
+            }
+
+            con_config->n_uris++;
+        }
 
         _con_config_unref(priv->con_config);
         priv->con_config = con_config;
@@ -1513,7 +1717,7 @@ config_changed_cb(NMConfig           *config,
                   NMConfigData       *old_data,
                   NMConnectivity     *self)
 {
-    update_config(self, config_data);
+    update_config(self, config_data, old_data);
 }
 
 /*****************************************************************************/
@@ -1544,7 +1748,7 @@ nm_connectivity_init(NMConnectivity *self)
     }
 #endif
 
-    update_config(self, nm_config_get_data(priv->config));
+    update_config(self, nm_config_get_data(priv->config), NULL);
 }
 
 static void

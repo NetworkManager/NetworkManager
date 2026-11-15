@@ -179,6 +179,8 @@ gint64   nm_config_data_get_value_int64(const NMConfigData *self,
 char      **nm_config_data_get_plugins(const NMConfigData *config_data, gboolean allow_default);
 gboolean    nm_config_data_get_connectivity_enabled(const NMConfigData *config_data);
 const char *nm_config_data_get_connectivity_uri(const NMConfigData *config_data);
+const char *const *
+nm_config_data_get_connectivity_alternative_uris(const NMConfigData *config_data);
 guint       nm_config_data_get_connectivity_interval(const NMConfigData *config_data);
 guint       nm_config_data_get_connectivity_timeout(const NMConfigData *config_data);
 const char *nm_config_data_get_connectivity_response(const NMConfigData *config_data);

@@ -2590,6 +2590,77 @@ test_kernel_cmdline_match_check(void)
 /*****************************************************************************/
 
 static void
+_test_connectivity_parse_uri_entry(const char *entry,
+                                   const char *exp_uri,
+                                   const char *exp_host,
+                                   const char *exp_port,
+                                   const char *exp_response)
+{
+    gs_free char *uri      = NULL;
+    gs_free char *host     = NULL;
+    gs_free char *port     = NULL;
+    gs_free char *response = NULL;
+    gboolean      success;
+
+    success = nm_connectivity_parse_uri_entry(entry, &uri, &host, &port, &response);
+    if (!exp_uri) {
+        g_assert(!success);
+        g_assert(!uri);
+        g_assert(!host);
+        g_assert(!port);
+        g_assert(!response);
+        return;
+    }
+
+    g_assert(success);
+    g_assert_cmpstr(uri, ==, exp_uri);
+    g_assert_cmpstr(host, ==, exp_host);
+    g_assert_cmpstr(port, ==, exp_port);
+    g_assert_cmpstr(response, ==, exp_response);
+}
+
+static void
+test_connectivity_parse_uri_entry(void)
+{
+    _test_connectivity_parse_uri_entry("http://example.com",
+                                       "http://example.com",
+                                       "example.com",
+                                       NULL,
+                                       NULL);
+    _test_connectivity_parse_uri_entry("http://example.com:8080/check.txt",
+                                       "http://example.com:8080/check.txt",
+                                       "example.com",
+                                       "8080",
+                                       NULL);
+    _test_connectivity_parse_uri_entry("http://example.com/|",
+                                       "http://example.com/",
+                                       "example.com",
+                                       NULL,
+                                       "");
+    _test_connectivity_parse_uri_entry("http://example.com/|NetworkManager is online",
+                                       "http://example.com/",
+                                       "example.com",
+                                       NULL,
+                                       "NetworkManager is online");
+    _test_connectivity_parse_uri_entry("http://example.com/|a|b",
+                                       "http://example.com/",
+                                       "example.com",
+                                       NULL,
+                                       "a|b");
+    _test_connectivity_parse_uri_entry("https://example.com/|OK",
+                                       "https://example.com/",
+                                       "example.com",
+                                       "443",
+                                       "OK");
+
+    _test_connectivity_parse_uri_entry("", NULL, NULL, NULL, NULL);
+    _test_connectivity_parse_uri_entry("|OK", NULL, NULL, NULL, NULL);
+    _test_connectivity_parse_uri_entry("example.com", NULL, NULL, NULL, NULL);
+    _test_connectivity_parse_uri_entry("ftp://example.com/|OK", NULL, NULL, NULL, NULL);
+    _test_connectivity_parse_uri_entry("http://[::1]/", NULL, NULL, NULL, NULL);
+}
+
+static void
 test_connectivity_state_cmp(void)
 {
     NMConnectivityState a;
@@ -3041,6 +3112,8 @@ main(int argc, char **argv)
                          test_nm_utils_dhcp_client_id_systemd_node_specific);
 
     g_test_add_func("/core/general/test_connectivity_state_cmp", test_connectivity_state_cmp);
+    g_test_add_func("/core/general/test_connectivity_parse_uri_entry",
+                    test_connectivity_parse_uri_entry);
     g_test_add_func("/core/general/test_kernel_cmdline_match_check",
                     test_kernel_cmdline_match_check);
 

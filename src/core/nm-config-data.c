@@ -87,6 +87,7 @@ typedef struct {
     struct {
         gboolean enabled;
         char    *uri;
+        char   **alternative_uris;
         char    *response;
         guint    interval;
         guint    timeout;
@@ -298,6 +299,14 @@ nm_config_data_get_connectivity_uri(const NMConfigData *self)
     g_return_val_if_fail(self, NULL);
 
     return NM_CONFIG_DATA_GET_PRIVATE(self)->connectivity.uri;
+}
+
+const char *const *
+nm_config_data_get_connectivity_alternative_uris(const NMConfigData *self)
+{
+    g_return_val_if_fail(self, NULL);
+
+    return (const char *const *) NM_CONFIG_DATA_GET_PRIVATE(self)->connectivity.alternative_uris;
 }
 
 guint
@@ -2157,6 +2166,8 @@ nm_config_data_diff(NMConfigData *old_data, NMConfigData *new_data)
                != nm_config_data_get_connectivity_timeout(new_data)
         || !nm_streq0(nm_config_data_get_connectivity_uri(old_data),
                       nm_config_data_get_connectivity_uri(new_data))
+        || !nm_strv_equal(nm_config_data_get_connectivity_alternative_uris(old_data),
+                          nm_config_data_get_connectivity_alternative_uris(new_data))
         || !nm_streq0(nm_config_data_get_connectivity_response(old_data),
                       nm_config_data_get_connectivity_response(new_data)))
         changes |= NM_CONFIG_CHANGE_CONNECTIVITY;
@@ -2332,6 +2343,7 @@ constructed(GObject *object)
     NMConfigData        *self = NM_CONFIG_DATA(object);
     NMConfigDataPrivate *priv = NM_CONFIG_DATA_GET_PRIVATE(self);
     char                *str;
+    char               **strv;
 
     priv->keyfile = _merge_keyfiles(priv->keyfile_user, priv->keyfile_intern);
 
@@ -2352,6 +2364,18 @@ constructed(GObject *object)
                                                         NM_CONFIG_KEYFILE_GROUP_CONNECTIVITY,
                                                         NM_CONFIG_KEYFILE_KEY_CONNECTIVITY_RESPONSE,
                                                         NULL);
+    strv = g_key_file_get_string_list(priv->keyfile,
+                                      NM_CONFIG_KEYFILE_GROUP_CONNECTIVITY,
+                                      NM_CONFIG_KEYFILE_KEY_CONNECTIVITY_ALTERNATIVE_URIS,
+                                      NULL,
+                                      NULL);
+    if (strv) {
+        nm_strv_cleanup(strv, TRUE, TRUE, TRUE);
+        if (strv[0])
+            priv->connectivity.alternative_uris = strv;
+        else
+            g_free(strv);
+    }
     str = nm_config_keyfile_get_value(priv->keyfile,
                                       NM_CONFIG_KEYFILE_GROUP_MAIN,
                                       NM_CONFIG_KEYFILE_KEY_MAIN_AUTOCONNECT_RETRIES_DEFAULT,
@@ -2492,6 +2516,7 @@ finalize(GObject *gobject)
     g_free(priv->config_description);
 
     g_free(priv->connectivity.uri);
+    g_strfreev(priv->connectivity.alternative_uris);
     g_free(priv->connectivity.response);
 
     g_slist_free_full(priv->no_auto_default.specs, g_free);

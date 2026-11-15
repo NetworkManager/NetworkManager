@@ -1586,6 +1586,30 @@ managed=1
           </para></listitem>
         </varlistentry>
         <varlistentry>
+          <term><varname>alternative-uris</varname></term>
+          <listitem><para>A list of alternative URIs to try when the
+          <varname>uri</varname> cannot be contacted, for example because
+          its host name cannot be resolved, the connection cannot be
+          established, the server does not answer in time (see
+          <varname>timeout</varname>), or the server answers with an HTTP
+          error status (400 or higher, except 511, which indicates a captive
+          portal). The URIs are tried in the given order; the first one that
+          answers without an error status determines the result. If the last
+          URI answers with an error status, the response is evaluated as
+          usual.
+          Each entry is either a URI, or a URI followed by
+          <literal>|</literal> and the expected response for that URI.
+          If an entry has no expected response, the
+          <varname>response</varname> option is used. An empty response, as
+          in <literal>http://example.com/|</literal>, means that the server is
+          expected to answer with status code 204 or with no data. Since the
+          list is separated by commas, a comma in a response must be written
+          as <literal>\,</literal>. Entries that are not a valid HTTP or HTTPS
+          URI, or that repeat a previous URI, are ignored. If unset, only
+          <varname>uri</varname> is used.
+          </para></listitem>
+        </varlistentry>
+        <varlistentry>
           <term><varname>interval</varname></term>
           <listitem><para>Specified in seconds; controls how often
           connectivity is checked when a network connection exists. If
@@ -1597,7 +1621,12 @@ managed=1
           <listitem><para>Specified in seconds; controls how long
           to wait for a response before connectivity is marked as
           limited. The time needed to resolve the host name of the
-          URI is included. If missing, the default is 20 seconds.</para></listitem>
+          URI is included. If missing, the default is 20 seconds. If
+          <varname>alternative-uris</varname> is set, the timeout
+          covers the whole check, not each URI: every URI gets an
+          equal share of the time left when it is tried, and the
+          time not used by a URI that fails early goes to the
+          following ones.</para></listitem>
         </varlistentry>
         <varlistentry>
           <term><varname>response</varname></term>
