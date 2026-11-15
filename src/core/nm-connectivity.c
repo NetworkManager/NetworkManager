@@ -202,6 +202,41 @@ _con_config_get_response(const ConConfig *con_config)
 
 /*****************************************************************************/
 
+#if WITH_CONCHECK
+static void
+_concheck_curl_cleanup(NMConnectivityCheckHandle *cb_data)
+{
+    if (cb_data->concheck.curl_ehandle) {
+        /* Contrary to what cURL manual claim it is *not* safe to remove
+         * the easy handle "at any moment"; specifically it's not safe to
+         * remove *any* handle from within a libcurl callback. That is
+         * why we queue completed handles in this case.
+         *
+         * Callers must therefore not call this function from within a
+         * libcurl callback. */
+        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_WRITEFUNCTION, NULL);
+        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_WRITEDATA, NULL);
+        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_HEADERFUNCTION, NULL);
+        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_HEADERDATA, NULL);
+        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_PRIVATE, NULL);
+        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_HTTPHEADER, NULL);
+
+        curl_multi_remove_handle(cb_data->concheck.curl_mhandle, cb_data->concheck.curl_ehandle);
+        curl_easy_cleanup(cb_data->concheck.curl_ehandle);
+        curl_multi_cleanup(cb_data->concheck.curl_mhandle);
+
+        curl_slist_free_all(cb_data->concheck.request_headers);
+        curl_slist_free_all(cb_data->concheck.hosts);
+
+        cb_data->concheck.curl_ehandle    = NULL;
+        cb_data->concheck.curl_mhandle    = NULL;
+        cb_data->concheck.request_headers = NULL;
+        cb_data->concheck.hosts           = NULL;
+    }
+    nm_clear_g_source_inst(&cb_data->concheck.curl_timer);
+}
+#endif
+
 static void
 cb_data_complete(NMConnectivityCheckHandle *cb_data,
                  NMConnectivityState        state,
@@ -224,29 +259,7 @@ cb_data_complete(NMConnectivityCheckHandle *cb_data,
     c_list_unlink_stale(&cb_data->handles_lst);
 
 #if WITH_CONCHECK
-    if (cb_data->concheck.curl_ehandle) {
-        /* Contrary to what cURL manual claim it is *not* safe to remove
-         * the easy handle "at any moment"; specifically it's not safe to
-         * remove *any* handle from within a libcurl callback. That is
-         * why we queue completed handles in this case.
-         *
-         * cb_data_complete() is however only called *not* from within a
-         * libcurl callback. So, this is fine. */
-        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_WRITEFUNCTION, NULL);
-        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_WRITEDATA, NULL);
-        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_HEADERFUNCTION, NULL);
-        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_HEADERDATA, NULL);
-        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_PRIVATE, NULL);
-        curl_easy_setopt(cb_data->concheck.curl_ehandle, CURLOPT_HTTPHEADER, NULL);
-
-        curl_multi_remove_handle(cb_data->concheck.curl_mhandle, cb_data->concheck.curl_ehandle);
-        curl_easy_cleanup(cb_data->concheck.curl_ehandle);
-        curl_multi_cleanup(cb_data->concheck.curl_mhandle);
-
-        curl_slist_free_all(cb_data->concheck.request_headers);
-        curl_slist_free_all(cb_data->concheck.hosts);
-    }
-    nm_clear_g_source_inst(&cb_data->concheck.curl_timer);
+    _concheck_curl_cleanup(cb_data);
     nm_clear_g_cancellable(&cb_data->concheck.resolve_cancellable);
 #endif
 
