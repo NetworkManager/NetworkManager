@@ -1596,7 +1596,8 @@ managed=1
           <term><varname>timeout</varname></term>
           <listitem><para>Specified in seconds; controls how long
           to wait for a response before connectivity is marked as
-          limited.  If missing, the default is 20 seconds.</para></listitem>
+          limited. The time needed to resolve the host name of the
+          URI is included. If missing, the default is 20 seconds.</para></listitem>
         </varlistentry>
         <varlistentry>
           <term><varname>response</varname></term>

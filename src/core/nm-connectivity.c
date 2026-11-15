@@ -630,6 +630,17 @@ _timeout_cb(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+static void
+_concheck_arm_timeout(NMConnectivityCheckHandle *cb_data)
+{
+    /* The timeout also covers name resolution. Otherwise, a resolver that
+     * doesn't answer would leave the check pending indefinitely. */
+    nm_clear_g_source_inst(&cb_data->timeout_source);
+    cb_data->timeout_source = nm_g_timeout_add_seconds_source(cb_data->concheck.con_config->timeout,
+                                                              _timeout_cb,
+                                                              cb_data);
+}
+
 static gboolean
 easy_debug_enabled(void)
 {
@@ -743,9 +754,6 @@ do_curl_request(NMConnectivityCheckHandle *cb_data, const char *hosts)
     cb_data->concheck.curl_mhandle    = mhandle;
     cb_data->concheck.curl_ehandle    = ehandle;
     cb_data->concheck.request_headers = curl_slist_append(NULL, "Connection: close");
-    cb_data->timeout_source = nm_g_timeout_add_seconds_source(cb_data->concheck.con_config->timeout,
-                                                              _timeout_cb,
-                                                              cb_data);
 
     curl_multi_setopt(mhandle, CURLMOPT_SOCKETFUNCTION, multi_socket_cb);
     curl_multi_setopt(mhandle, CURLMOPT_SOCKETDATA, cb_data);
@@ -1219,6 +1227,8 @@ nm_connectivity_check_start(NMConnectivity             *self,
                 return cb_data;
             }
 
+            _concheck_arm_timeout(cb_data);
+
             /* first check whether there has been a per-link DNS configured */
             g_dbus_connection_call(cb_data->concheck.dbus_connection,
                                    "org.freedesktop.resolve1",
@@ -1235,6 +1245,7 @@ nm_connectivity_check_start(NMConnectivity             *self,
             return cb_data;
         }
 
+        _concheck_arm_timeout(cb_data);
         system_resolver_resolve(cb_data);
         return cb_data;
     }
