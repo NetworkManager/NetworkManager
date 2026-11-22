@@ -1811,7 +1811,7 @@
     </setting>
     <setting name="link" >
         <property name="admin-state"
-                  nmcli-description="The administrative state to apply to the link on activation or reapply. The default is &quot;up&quot; (1). With &quot;down&quot; (0), both IP methods must be &quot;disabled&quot;. Omitted IP settings default to &quot;disabled&quot;."
+                  nmcli-description="The administrative state to apply to the link on activation or reapply. The default is &quot;up&quot; (1). With &quot;down&quot; (0), both IP methods must be &quot;disabled&quot;. Omitted IP settings default to &quot;disabled&quot;. Currently, only Open vSwitch internal interfaces support the down state. This includes the bridge&apos;s local interface and additional internal interfaces. The interface stays attached to its OVS port. On OVS-DPDK bridges, keeping the interface down avoids passing traffic through the kernel, which can degrade datapath performance and overload the OVS main thread."
                   format="choice (NMSettingLinkAdminState)"
                   values="down (0), up (1)" />
         <property name="gso-max-segments"
