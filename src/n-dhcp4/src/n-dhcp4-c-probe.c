@@ -885,17 +885,17 @@ static int n_dhcp4_client_probe_transition_offer(NDhcp4ClientProbe *probe, NDhcp
         switch (probe->state) {
         case N_DHCP4_CLIENT_PROBE_STATE_SELECTING:
 
-                r = n_dhcp4_client_probe_raise(probe,
-                                               &node,
-                                               N_DHCP4_CLIENT_EVENT_OFFER);
-                if (r)
-                        return r;
-
                 r = n_dhcp4_client_lease_new(&lease, message);
                 if (r)
                         return r;
 
                 message = NULL; /* consumed */
+
+                r = n_dhcp4_client_probe_raise(probe,
+                                               &node,
+                                               N_DHCP4_CLIENT_EVENT_OFFER);
+                if (r)
+                        return r;
 
                 n_dhcp4_client_lease_link(lease, probe);
 
@@ -930,28 +930,30 @@ static int n_dhcp4_client_probe_transition_ack(NDhcp4ClientProbe *probe, NDhcp4I
 
         switch (probe->state) {
         case N_DHCP4_CLIENT_PROBE_STATE_REBINDING:
-                n_dhcp4_incoming_get_yiaddr(message, &client);
-
-                r = n_dhcp4_incoming_query_server_identifier(message, &server);
-                if (r)
-                        return r;
-                r = n_dhcp4_c_connection_connect(&probe->connection, &client, &server);
-                if (r)
-                        return r;
-                /* fall-through */
         case N_DHCP4_CLIENT_PROBE_STATE_RENEWING:
-
-                r = n_dhcp4_client_probe_raise(probe,
-                                               &node,
-                                               N_DHCP4_CLIENT_EVENT_EXTENDED);
-                if (r)
-                        return r;
 
                 r = n_dhcp4_client_lease_new(&lease, message);
                 if (r)
                         return r;
 
                 message = NULL; /* consumed */
+
+                if (probe->state == N_DHCP4_CLIENT_PROBE_STATE_REBINDING) {
+                        n_dhcp4_incoming_get_yiaddr(lease->message, &client);
+
+                        r = n_dhcp4_incoming_query_server_identifier(lease->message, &server);
+                        if (r)
+                                return r;
+                        r = n_dhcp4_c_connection_connect(&probe->connection, &client, &server);
+                        if (r)
+                                return r;
+                }
+
+                r = n_dhcp4_client_probe_raise(probe,
+                                               &node,
+                                               N_DHCP4_CLIENT_EVENT_EXTENDED);
+                if (r)
+                        return r;
 
                 n_dhcp4_client_lease_link(lease, probe);
 
@@ -966,17 +968,17 @@ static int n_dhcp4_client_probe_transition_ack(NDhcp4ClientProbe *probe, NDhcp4I
         case N_DHCP4_CLIENT_PROBE_STATE_REQUESTING:
         case N_DHCP4_CLIENT_PROBE_STATE_REBOOTING:
 
-                r = n_dhcp4_client_probe_raise(probe,
-                                               &node,
-                                               N_DHCP4_CLIENT_EVENT_GRANTED);
-                if (r)
-                        return r;
-
                 r = n_dhcp4_client_lease_new(&lease, message);
                 if (r)
                         return r;
 
                 message = NULL; /* consumed */
+
+                r = n_dhcp4_client_probe_raise(probe,
+                                               &node,
+                                               N_DHCP4_CLIENT_EVENT_GRANTED);
+                if (r)
+                        return r;
 
                 n_dhcp4_client_lease_link(lease, probe);
 
