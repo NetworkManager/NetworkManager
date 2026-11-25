@@ -80,6 +80,9 @@ test('Connection Handling', test_connection)
 test_message = executable('test-message', ['test-message.c'], dependencies: libndhcp4_dep)
 test('Message Handling', test_message)
 
+test_probe = executable('test-probe', ['test-probe.c'], dependencies: libndhcp4_dep)
+test('Probe Handling', test_probe)
+
 test_run_client = executable('test-run-client', ['test-run-client.c'], dependencies: libndhcp4_dep)
 test('Client Runner', test_run_client, args: ['--test'])
 

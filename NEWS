@@ -20,6 +20,9 @@ Overview of changes since NetworkManager-1.56.1
   fast-leave, isolated, learning, locked, multicast-flood,
   multicast-to-unicast, neighbor-suppress, neighbor-vlan-suppress,
   root-block, unicast-flood, vlan-tunnel.
+* Fix a NULL pointer dereference in the internal DHCPv4 client that an
+  on-link attacker could trigger with a malformed DHCPv4 OFFER or ACK,
+  crashing NetworkManager (CVE-2026-132787).
 
 ===============================================
 NetworkManager-1.56.1
