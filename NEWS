@@ -58,6 +58,11 @@ Core:
   down avoids passing traffic through the kernel, which can degrade datapath
   performance and overload the OVS main thread.
 
+DHCP:
+* Fix a NULL pointer dereference in the internal DHCPv4 client that an
+  on-link attacker could trigger with a malformed DHCPv4 OFFER or ACK,
+  crashing NetworkManager (CVE-2026-132787).
+
 initrd:
 * Add the "rd.net.timeout.ip-required" kernel command line argument
   to configure, in seconds, the required timeout that "ip=dhcp,dhcp6"
