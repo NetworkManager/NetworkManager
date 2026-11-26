@@ -15,6 +15,9 @@ Overview of changes since NetworkManager-1.58.1
   crashing NetworkManager (CVE-2026-132787).
 * Fix potential use-after-free when multiple DHCPv6 leases are
   received before DAD completes (CVE-2026-135229).
+* Fix an out-of-bounds write in the Azure provider of nm-cloud-setup,
+  that a malicious or spoofed metadata server could trigger with an
+  invalid IP address index.
 
 ===============================================
 NetworkManager-1.58.1
