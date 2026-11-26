@@ -62,6 +62,8 @@ DHCP:
 * Fix a NULL pointer dereference in the internal DHCPv4 client that an
   on-link attacker could trigger with a malformed DHCPv4 OFFER or ACK,
   crashing NetworkManager (CVE-2026-132787).
+* Fix potential use-after-free when multiple DHCPv6 leases are
+  received before DAD completes (CVE-2026-135229).
 
 initrd:
 * Add the "rd.net.timeout.ip-required" kernel command line argument
