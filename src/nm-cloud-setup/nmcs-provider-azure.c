@@ -155,6 +155,7 @@ _get_config_fetch_done_cb(NMHttpClient      *http_client,
         _LOGD("interface[%" G_GSSIZE_FORMAT "]: received address %s",
               iface_data->intern_iface_idx,
               nm_inet4_ntop(tmp_addr, tmp_addr_str));
+        nm_assert(ipaddress_idx < iface_get_config->ipv4s_len);
         iface_get_config->ipv4s_arr[ipaddress_idx] = tmp_addr;
         break;
 
@@ -297,7 +298,7 @@ _get_config_ips_prefix_list_cb(GObject *source, GAsyncResult *result, gpointer u
 
         ipaddress_req_data                = g_new(AzureIpAddressReqData, 1);
         ipaddress_req_data->iface_data    = iface_data;
-        ipaddress_req_data->ipaddress_idx = ips_prefix_idx;
+        ipaddress_req_data->ipaddress_idx = iface_data->n_iface_data_pending;
 
         iface_data->n_iface_data_pending++;
         nm_http_client_poll_req(
