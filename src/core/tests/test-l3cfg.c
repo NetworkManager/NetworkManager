@@ -40,6 +40,7 @@ typedef struct {
     const char        *ifname1;
     NMPLinkAddress     hwaddr0;
     NMPLinkAddress     hwaddr1;
+    NMEtherAddr        hwaddr_other;
     int                ifindex0;
     int                ifindex1;
 } TestFixture1;
@@ -84,6 +85,9 @@ _test_fixture_1_setup(TestFixture1 *f, int test_idx)
 
     f->hwaddr0 = l0->l_address;
     f->hwaddr1 = l1->l_address;
+
+    /* Not used by any local link. To simulate another host on the network. */
+    f->hwaddr_other = NM_ETHER_ADDR_INIT(0xAA, 0xAA, test_idx, 0x00, 0x00, 0x22);
 
     g_assert(nm_platform_link_change_flags(f->platform, f->ifindex0, IFF_UP, TRUE) >= 0);
     g_assert(nm_platform_link_change_flags(f->platform, f->ifindex1, IFF_UP, TRUE) >= 0);
@@ -1074,6 +1078,160 @@ test_l3_ipv6ll(gconstpointer test_data)
 
 /*****************************************************************************/
 
+typedef struct {
+    in_addr_t addr;
+    bool      conflict_seen;
+} TestL3AcdDefendTypeData;
+
+static void
+_test_l3_acd_defend_type_signal_notify(NML3Cfg                    *l3cfg,
+                                       const NML3ConfigNotifyData *notify_data,
+                                       TestL3AcdDefendTypeData    *tdata)
+{
+    if (notify_data->notify_type != NM_L3_CONFIG_NOTIFY_TYPE_ACD_EVENT)
+        return;
+    if (notify_data->acd_event.info.addr != tdata->addr)
+        return;
+    if (notify_data->acd_event.info.state == NM_L3_ACD_ADDR_STATE_CONFLICT)
+        tdata->conflict_seen = TRUE;
+}
+
+static NML3AcdAddrState
+_test_l3_acd_defend_type_get_state(NML3Cfg *l3cfg, in_addr_t addr)
+{
+    const NML3AcdAddrInfo *acd_info;
+
+    acd_info = nm_l3cfg_get_acd_addr_info(l3cfg, addr);
+    return acd_info ? acd_info->state : NM_L3_ACD_ADDR_STATE_INIT;
+}
+
+static void
+test_l3_acd_defend_type(gconstpointer test_data)
+{
+    const int                                      TEST_IDX     = GPOINTER_TO_INT(test_data);
+    nm_auto(_test_fixture_1_teardown) TestFixture1 test_fixture = {};
+    const TestFixture1                            *f;
+    gs_unref_object NML3Cfg                       *l3cfg0        = NULL;
+    nm_auto_unref_l3cd_init NML3ConfigData        *l3cd          = NULL;
+    NML3CfgCommitTypeHandle                       *commit_type_1 = NULL;
+    NMTstpAcdDefender                             *acd_defender  = NULL;
+    TestL3AcdDefendTypeData                        tdata         = {
+        .addr = nmtst_inet4_from_string("192.168.133.45"),
+    };
+
+    _LOGD("test start (/l3-acd-defend-type/%d)", TEST_IDX);
+
+    if (nmtst_test_quick()) {
+        gs_free char *msg =
+            g_strdup_printf("Skipping test: don't run long running test %s (NMTST_DEBUG=slow)\n",
+                            g_get_prgname() ?: "test-l3cfg");
+
+        g_test_skip(msg);
+        return;
+    }
+
+    f = _test_fixture_1_setup(&test_fixture, TEST_IDX);
+
+    l3cfg0 = _netns_access_l3cfg(f->netns, f->ifindex0);
+
+    g_signal_connect(l3cfg0,
+                     NM_L3CFG_SIGNAL_NOTIFY,
+                     G_CALLBACK(_test_l3_acd_defend_type_signal_notify),
+                     &tdata);
+
+    commit_type_1 =
+        nm_l3cfg_commit_type_register(l3cfg0, NM_L3_CFG_COMMIT_TYPE_UPDATE, NULL, "test1");
+
+    l3cd = nm_l3_config_data_new(f->multiidx, f->ifindex0, NM_IP_CONFIG_SOURCE_UNKNOWN);
+    nm_l3_config_data_add_address_4(l3cd,
+                                    NM_PLATFORM_IP4_ADDRESS_INIT(.address      = tdata.addr,
+                                                                 .peer_address = tdata.addr,
+                                                                 .plen         = 24, ));
+
+    /* Like the DHCP client, first probe the address with defend type "once". */
+    if (!nm_l3cfg_add_config(l3cfg0,
+                             GINT_TO_POINTER('a'),
+                             FALSE,
+                             l3cd,
+                             'a',
+                             0,
+                             0,
+                             NM_PLATFORM_ROUTE_METRIC_DEFAULT_IP4,
+                             NM_PLATFORM_ROUTE_METRIC_DEFAULT_IP6,
+                             0,
+                             0,
+                             NM_DNS_PRIORITY_DEFAULT_NORMAL,
+                             NM_DNS_PRIORITY_DEFAULT_NORMAL,
+                             NM_L3_ACD_DEFEND_TYPE_ONCE,
+                             200,
+                             NM_L3CFG_CONFIG_FLAGS_ONLY_FOR_ACD,
+                             NM_L3_CONFIG_MERGE_FLAGS_NONE))
+        g_assert_not_reached();
+
+    nm_l3cfg_commit_on_idle_schedule(l3cfg0, NM_L3_CFG_COMMIT_TYPE_AUTO);
+
+    nmtst_main_context_iterate_until_assert_full(
+        NULL,
+        5000,
+        100,
+        _test_l3_acd_defend_type_get_state(l3cfg0, tdata.addr) == NM_L3_ACD_ADDR_STATE_READY);
+
+    /* Then, like the device after the lease is accepted, configure the address
+     * with defend type "always" and without ACD timeout. */
+    if (!nm_l3cfg_add_config(l3cfg0,
+                             GINT_TO_POINTER('b'),
+                             FALSE,
+                             l3cd,
+                             'b',
+                             0,
+                             0,
+                             NM_PLATFORM_ROUTE_METRIC_DEFAULT_IP4,
+                             NM_PLATFORM_ROUTE_METRIC_DEFAULT_IP6,
+                             0,
+                             0,
+                             NM_DNS_PRIORITY_DEFAULT_NORMAL,
+                             NM_DNS_PRIORITY_DEFAULT_NORMAL,
+                             NM_L3_ACD_DEFEND_TYPE_ALWAYS,
+                             0,
+                             NM_L3CFG_CONFIG_FLAGS_NONE,
+                             NM_L3_CONFIG_MERGE_FLAGS_NONE))
+        g_assert_not_reached();
+
+    nm_l3cfg_commit_on_idle_schedule(l3cfg0, NM_L3_CFG_COMMIT_TYPE_AUTO);
+
+    nmtst_main_context_iterate_until_assert_full(
+        NULL,
+        5000,
+        100,
+        _test_l3_acd_defend_type_get_state(l3cfg0, tdata.addr) == NM_L3_ACD_ADDR_STATE_DEFENDING);
+
+    /* Another host announces the address three times, 2 seconds apart. With defend
+     * type "once", the second announcement would be reported as conflict. With
+     * "always", the address keeps being defended. */
+    acd_defender = nmtstp_acd_defender_new(f->ifindex1, tdata.addr, &f->hwaddr_other);
+
+    nmtst_main_context_iterate_until(NULL, 5000, FALSE);
+
+    g_assert(!tdata.conflict_seen);
+    g_assert_cmpint(_test_l3_acd_defend_type_get_state(l3cfg0, tdata.addr),
+                    ==,
+                    NM_L3_ACD_ADDR_STATE_DEFENDING);
+
+    nmtstp_acd_defender_destroy(g_steal_pointer(&acd_defender));
+
+    g_signal_handlers_disconnect_by_func(l3cfg0,
+                                         G_CALLBACK(_test_l3_acd_defend_type_signal_notify),
+                                         &tdata);
+
+    nm_l3cfg_remove_config_all(l3cfg0, GINT_TO_POINTER('b'));
+    nm_l3cfg_remove_config_all(l3cfg0, GINT_TO_POINTER('a'));
+    nm_l3cfg_commit_type_unregister(l3cfg0, commit_type_1);
+
+    _LOGD("test end (/l3-acd-defend-type/%d)", TEST_IDX);
+}
+
+/*****************************************************************************/
+
 NMTstpSetupFunc const _nmtstp_setup_platform_func = nm_linux_platform_setup;
 
 void
@@ -1095,4 +1253,5 @@ _nmtstp_setup_tests(void)
     g_test_add_data_func("/l3-ipv6ll/2", GINT_TO_POINTER(2), test_l3_ipv6ll);
     g_test_add_data_func("/l3-ipv6ll/3", GINT_TO_POINTER(3), test_l3_ipv6ll);
     g_test_add_data_func("/l3-ipv6ll/4", GINT_TO_POINTER(4), test_l3_ipv6ll);
+    g_test_add_data_func("/l3-acd-defend-type/1", GINT_TO_POINTER(1), test_l3_acd_defend_type);
 }

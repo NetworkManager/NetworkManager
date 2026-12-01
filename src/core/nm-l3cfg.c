@@ -2674,16 +2674,13 @@ handle_init:
             _nm_l3cfg_emit_signal_notify_acd_event_queue(self, acd_data);
         }
 
-        if (_l3_acd_ipv4_addresses_on_link_contains(self, acd_data->info.addr)) {
-            log_reason = "address already configured";
-            goto handle_probing_done;
-        }
-
-        if (acd_data->info.state == NM_L3_ACD_ADDR_STATE_EXTERNAL_REMOVED)
-            return;
-
         /* we just did a commit of the IP configuration and now visit all ACD states
-         * and kick off the necessary actions... */
+         * and kick off the necessary actions...
+         *
+         * The trackers might have changed since the address was probed. For example,
+         * the DHCP client probes the address with defend type "once", and afterwards
+         * the device configures it with "always". Update the defend type also if the
+         * address is already configured. */
         if (_acd_data_collect_tracks_data(self,
                                           acd_data,
                                           NM_TERNARY_TRUE,
@@ -2693,6 +2690,14 @@ handle_init:
             nm_assert_not_reached();
 
         acd_data->acd_defend_type_desired = acd_defend_type;
+
+        if (_l3_acd_ipv4_addresses_on_link_contains(self, acd_data->info.addr)) {
+            log_reason = "address already configured";
+            goto handle_probing_done;
+        }
+
+        if (acd_data->info.state == NM_L3_ACD_ADDR_STATE_EXTERNAL_REMOVED)
+            return;
 
         if (acd_timeout_msec <= 0) {
             log_reason = "acd disabled by configuration";
