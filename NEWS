@@ -10,6 +10,9 @@ USE AT YOUR OWN RISK. NOT RECOMMENDED FOR PRODUCTION USE!
 
 Core:
 * Flush systemd-resolved caches after updating the DNS configuration.
+* Fix default DNS selection for WireGuard connections with an automatic
+  default route and search domains, so their DNS servers are also eligible
+  to resolve names outside those domains.
 * Improve the error message returned when a connection activation
   fails because no compatible device is found.
 * For private connections (the ones that specify a user in the

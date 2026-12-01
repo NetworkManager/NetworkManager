@@ -1574,7 +1574,8 @@ _mgr_configs_data_construct(NMDnsManager *self)
         nm_l3_config_data_get_nameservers(ip_data->l3cd, ip_data->addr_family, &num);
         if (num == 0)
             continue;
-        if (nm_l3_config_data_get_best_default_route(ip_data->l3cd, ip_data->addr_family)) {
+        /* Policy routing can hide default routes from the main-table heuristic. */
+        if (nm_l3_config_data_has_dns_default_route(ip_data->l3cd, ip_data->addr_family)) {
             /* FIXME(l3cfg): the best-default route of a l3cd is not significant! */
             add_wildcard = TRUE;
         } else {
@@ -1633,11 +1634,6 @@ _mgr_configs_data_construct(NMDnsManager *self)
          * If there is no default route, add the wildcard domain to all non-VPN
          * connections */
         if (wildcard_entries) {
-            /* FIXME: this heuristic of which device has a default route does
-             * not work with policy routing (as used by default with WireGuard).
-             * We should have a more stable mechanism where an NMIPConfig indicates
-             * whether it is suitable for certain operations (like having an automatically
-             * added "~" domain). */
             if (g_hash_table_contains(wildcard_entries, ip_data))
                 has_default_route_maybe = TRUE;
         } else {

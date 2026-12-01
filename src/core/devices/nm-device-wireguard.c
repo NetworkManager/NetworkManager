@@ -1853,6 +1853,8 @@ _get_dev2_ip_config(NMDeviceWireGuard *self, int addr_family)
             }
 
             nm_l3_config_data_add_route(l3cd, addr_family, NULL, &rt.rx);
+            if (prefix == 0 && auto_default_route_enabled)
+                nm_l3_config_data_set_dns_default_route_hint(l3cd, addr_family, TRUE);
         }
     }
 
