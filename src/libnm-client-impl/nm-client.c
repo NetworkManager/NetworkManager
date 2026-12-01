@@ -9443,3 +9443,81 @@ NM_BACKPORT_SYMBOL(libnm_1_54_5,
                    nm_setting_bridge_port_get_vlan_tunnel,
                    (NMSettingBridgePort * setting),
                    (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_bpdu_guard,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_broadcast_flood,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_fast_leave,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_isolated,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_learning,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_locked,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_multicast_flood,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_multicast_to_unicast,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_neighbor_suppress,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_neighbor_vlan_suppress,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_root_block,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_unicast_flood,
+                   (NMSettingBridgePort * setting),
+                   (setting));
+
+NM_BACKPORT_SYMBOL(libnm_1_56_2,
+                   gboolean,
+                   nm_setting_bridge_port_get_vlan_tunnel,
+                   (NMSettingBridgePort * setting),
+                   (setting));
