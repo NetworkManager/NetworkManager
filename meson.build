@@ -329,6 +329,13 @@ glib_dep = declare_dependency(
   ]
 )
 
+# Before GLib 2.90, G_DEFINE_TYPE() could generate an unused parent class
+# variable.
+if (cc.get_id() == 'clang' and cc.has_argument('-Wunused-but-set-global')
+    and gio_unix_dep.version().version_compare('< 2.90.0'))
+  add_project_arguments('-Wno-unused-but-set-global', language: 'c')
+endif
+
 enable_ifcfg_rh = get_option('ifcfg_rh')
 
 config_migrate_ifcfg_rh_default = get_option('config_migrate_ifcfg_rh_default').to_string()
