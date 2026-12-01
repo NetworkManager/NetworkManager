@@ -7751,6 +7751,69 @@ test_write_bridge_component(void)
 }
 
 static void
+test_write_bridge_port_unsupported(void)
+{
+    gs_unref_object NMConnection *connection = NULL;
+    gs_unref_object NMConnection *reread     = NULL;
+    nmtst_auto_unlinkfile char   *testfile   = NULL;
+    gs_free GParamSpec          **properties = NULL;
+    NMSettingBridgePort          *s_port;
+    guint                         n_properties;
+
+    connection = _connection_from_file(TEST_IFCFG_DIR "/ifcfg-test-bridge-component",
+                                       NULL,
+                                       TYPE_ETHERNET,
+                                       NULL);
+
+    _writer_new_connection(connection, TEST_SCRATCH_DIR, &testfile);
+    s_port = nm_connection_get_setting_bridge_port(connection);
+
+    /* A rejected update must not write even the supported changes. */
+    g_object_set(s_port, NM_SETTING_BRIDGE_PORT_HAIRPIN_MODE, FALSE, NULL);
+    properties = g_object_class_list_properties(G_OBJECT_GET_CLASS(s_port), &n_properties);
+
+    for (guint i = 0; i < n_properties; i++) {
+        GParamSpec           *pspec   = properties[i];
+        gs_free_error GError *error   = NULL;
+        gs_free char         *pattern = NULL;
+        gboolean              default_value;
+        gboolean              success;
+
+        if (!G_IS_PARAM_SPEC_BOOLEAN(pspec)
+            || nm_streq(pspec->name, NM_SETTING_BRIDGE_PORT_HAIRPIN_MODE))
+            continue;
+
+        default_value = NM_G_PARAM_SPEC_GET_DEFAULT_BOOLEAN(pspec);
+        g_object_set(s_port, pspec->name, !default_value, NULL);
+        success = nms_ifcfg_rh_writer_write_connection(connection,
+                                                       TEST_SCRATCH_DIR,
+                                                       testfile,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       &error);
+        g_assert(!success);
+
+        pattern = g_strdup_printf("*property 'bridge-port.%s'*nmcli connection migrate %s'*",
+                                  pspec->name,
+                                  nm_connection_get_uuid(connection));
+        nmtst_assert_error(error,
+                           NM_SETTINGS_ERROR,
+                           NM_SETTINGS_ERROR_NOT_SUPPORTED_BY_PLUGIN,
+                           pattern);
+
+        g_object_set(s_port, pspec->name, default_value, NULL);
+    }
+
+    reread = _connection_from_file(testfile, NULL, TYPE_ETHERNET, NULL);
+    s_port = nm_connection_get_setting_bridge_port(reread);
+
+    g_assert(nm_setting_bridge_port_get_hairpin_mode(s_port));
+}
+
+static void
 test_read_bridge_missing_stp(void)
 {
     gs_unref_object NMConnection *connection = NULL;
@@ -10913,6 +10976,7 @@ main(int argc, char **argv)
     g_test_add_func(TPATH "bridge/write-controller", test_write_bridge_main);
     g_test_add_func(TPATH "bridge/read-component", test_read_bridge_component);
     g_test_add_func(TPATH "bridge/write-component", test_write_bridge_component);
+    g_test_add_func(TPATH "bridge/write-port-unsupported", test_write_bridge_port_unsupported);
     g_test_add_func(TPATH "bridge/read-missing-stp", test_read_bridge_missing_stp);
 
     g_test_add_data_func(TPATH "team/read-controller-1",

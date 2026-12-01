@@ -1932,6 +1932,21 @@ write_bridge_setting(NMConnection *connection, shvarFile *ifcfg, gboolean *wired
 static gboolean
 write_bridge_port_setting(NMConnection *connection, shvarFile *ifcfg, GError **error)
 {
+    static const char *const unsupported_properties[] = {
+        NM_SETTING_BRIDGE_PORT_BPDU_GUARD,
+        NM_SETTING_BRIDGE_PORT_BROADCAST_FLOOD,
+        NM_SETTING_BRIDGE_PORT_FAST_LEAVE,
+        NM_SETTING_BRIDGE_PORT_ISOLATED,
+        NM_SETTING_BRIDGE_PORT_LEARNING,
+        NM_SETTING_BRIDGE_PORT_LOCKED,
+        NM_SETTING_BRIDGE_PORT_MULTICAST_FLOOD,
+        NM_SETTING_BRIDGE_PORT_MULTICAST_TO_UNICAST,
+        NM_SETTING_BRIDGE_PORT_NEIGHBOR_SUPPRESS,
+        NM_SETTING_BRIDGE_PORT_NEIGHBOR_VLAN_SUPPRESS,
+        NM_SETTING_BRIDGE_PORT_ROOT_BLOCK,
+        NM_SETTING_BRIDGE_PORT_UNICAST_FLOOD,
+        NM_SETTING_BRIDGE_PORT_VLAN_TUNNEL,
+    };
     NMSettingBridgePort *s_port;
     guint32              u32;
     GString             *string;
@@ -1939,6 +1954,23 @@ write_bridge_port_setting(NMConnection *connection, shvarFile *ifcfg, GError **e
     s_port = nm_connection_get_setting_bridge_port(connection);
     if (!s_port)
         return TRUE;
+
+    for (guint i = 0; i < G_N_ELEMENTS(unsupported_properties); i++) {
+        const char *property = unsupported_properties[i];
+        GParamSpec *pspec;
+        gboolean    value;
+
+        pspec = g_object_class_find_property(G_OBJECT_GET_CLASS(s_port), property);
+        g_object_get(s_port, property, &value, NULL);
+
+        if (value != NM_G_PARAM_SPEC_GET_DEFAULT_BOOLEAN(pspec)) {
+            gs_free char *name =
+                g_strconcat(NM_SETTING_BRIDGE_PORT_SETTING_NAME ".", property, NULL);
+
+            set_error_unsupported(error, connection, name, FALSE);
+            return FALSE;
+        }
+    }
 
     /* Bridge options */
     string = g_string_sized_new(32);
