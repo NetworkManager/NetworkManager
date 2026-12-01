@@ -6032,7 +6032,7 @@ nm_platform_ip_route_get(NMPlatform   *self,
 
     if (result < 0) {
         nm_assert(!route);
-        _LOGW("route: get IPv%c route for: %s failed with %s",
+        _LOGD("route: get IPv%c route for: %s failed with %s",
               nm_utils_addr_family_to_char(addr_family),
               inet_ntop(addr_family, address, buf, sizeof(buf)),
               nm_strerror(result));
