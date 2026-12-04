@@ -2115,33 +2115,52 @@ nm_platform_link_set_sriov_vfs(NMPlatform *self, int ifindex, const NMPlatformVF
 }
 
 gboolean
+nm_platform_link_change_bridge_vlans(NMPlatform                 *self,
+                                     int                         ifindex,
+                                     gboolean                    on_controller,
+                                     gboolean                    add,
+                                     const NMPlatformBridgeVlan *vlans,
+                                     guint                       num_vlans)
+{
+    guint i;
+    _CHECK_SELF(self, klass, FALSE);
+
+    g_return_val_if_fail(ifindex > 0, FALSE);
+    g_return_val_if_fail(num_vlans > 0 && vlans, FALSE);
+
+    if (_LOGD_ENABLED()) {
+        _LOG3D("link: %s bridge VLANs on %s",
+               add ? "setting" : "deleting",
+               on_controller ? "controller" : "self");
+        for (i = 0; i < num_vlans; i++) {
+            char                        sbuf[NM_UTILS_TO_STRING_BUFFER_SIZE];
+            const NMPlatformBridgeVlan *vlan = &vlans[i];
+
+            _LOG3D("link:   bridge VLAN %s",
+                   nm_platform_bridge_vlan_to_string(vlan, sbuf, sizeof(sbuf)));
+        }
+    }
+
+    return klass->link_change_bridge_vlans(self, ifindex, on_controller, add, vlans, num_vlans);
+}
+
+gboolean
 nm_platform_link_set_bridge_vlans(NMPlatform                 *self,
                                   int                         ifindex,
                                   gboolean                    on_controller,
                                   const NMPlatformBridgeVlan *vlans,
                                   guint                       num_vlans)
 {
-    guint i;
-    _CHECK_SELF(self, klass, FALSE);
+    const NMPlatformBridgeVlan all = {.vid_start = 1, .vid_end = 4094};
 
-    g_return_val_if_fail(ifindex > 0, FALSE);
-
-    if (_LOGD_ENABLED()) {
-        _LOG3D("link: %s bridge VLANs on %s",
-               vlans ? "setting" : "clearing",
-               on_controller ? "controller" : "self");
-        if (vlans) {
-            for (i = 0; i < num_vlans; i++) {
-                char                        sbuf[NM_UTILS_TO_STRING_BUFFER_SIZE];
-                const NMPlatformBridgeVlan *vlan = &vlans[i];
-
-                _LOG3D("link:   bridge VLAN %s",
-                       nm_platform_bridge_vlan_to_string(vlan, sbuf, sizeof(sbuf)));
-            }
-        }
-    }
-
-    return klass->link_set_bridge_vlans(self, ifindex, on_controller, vlans, num_vlans);
+    if (num_vlans == 0)
+        return nm_platform_link_change_bridge_vlans(self, ifindex, on_controller, FALSE, &all, 1);
+    return nm_platform_link_change_bridge_vlans(self,
+                                                ifindex,
+                                                on_controller,
+                                                TRUE,
+                                                vlans,
+                                                num_vlans);
 }
 
 gboolean
