@@ -13,7 +13,6 @@
 #include "NetworkManagerUtils.h"
 #include "nm-device-private.h"
 #include "libnm-platform/nm-platform.h"
-#include "libnm-platform/nm-platform-utils.h"
 #include "nm-device-factory.h"
 #include "libnm-core-aux-intern/nm-libnm-core-utils.h"
 #include "libnm-core-intern/nm-core-internal.h"
@@ -678,24 +677,70 @@ controller_update_port_connection(NMDevice     *device,
     return TRUE;
 }
 
-static gboolean
-is_bridge_pvid_changed(NMDevice *device, NMSettingBridge *s_bridge)
+static NMPlatformBridgeVlan *
+merge_bridge_vlan_default_pvid(NMPlatformBridgeVlan *vlans, guint *num_vlans, guint default_pvid)
 {
-    int                        ifindex = nm_device_get_ifindex(device);
-    const NMPlatformLnkBridge *nmp_link_br;
-    NMPlatform                *platform = nm_device_get_platform(device);
-    bool    desired_vlan_filtering      = nm_setting_bridge_get_vlan_filtering(s_bridge);
-    guint16 desired_pvid                = nm_setting_bridge_get_vlan_default_pvid(s_bridge);
+    NMPlatformBridgeVlan *vlan;
+    gboolean              has_pvid = FALSE;
+    guint                 i;
 
-    nm_platform_link_refresh(platform, ifindex);
-    nmp_link_br = nm_platform_link_get_lnk_bridge(platform, ifindex, NULL);
-
-    if (nmp_link_br) {
-        return desired_vlan_filtering != nmp_link_br->vlan_filtering
-               || desired_pvid != nmp_link_br->default_pvid;
-    } else {
-        return TRUE;
+    if (default_pvid == 0) {
+        /* default_pvid=0 means that the default PVID is disabled. No need to merge it. */
+        return vlans;
     }
+
+    for (i = 0; i < *num_vlans; i++) {
+        if (vlans[i].pvid) {
+            has_pvid = TRUE;
+            break;
+        }
+    }
+
+    /* search if the list of VLANs already contains the default PVID */
+    vlan = NULL;
+    for (i = 0; i < *num_vlans; i++) {
+        if (default_pvid >= vlans[i].vid_start && default_pvid <= vlans[i].vid_end) {
+            vlan = &vlans[i];
+            break;
+        }
+    }
+
+    if (!vlan) {
+        /* VLAN id not found, append the default PVID at the end.
+         * Set the PVID flag only if the port didn't have one. */
+        vlans = g_realloc_n(vlans, *num_vlans + 1, sizeof(NMPlatformBridgeVlan));
+        (*num_vlans)++;
+        vlans[*num_vlans - 1] = (NMPlatformBridgeVlan) {
+            .vid_start = default_pvid,
+            .vid_end   = default_pvid,
+            .untagged  = TRUE,
+            .pvid      = !has_pvid,
+        };
+    }
+
+    return vlans;
+}
+
+static gboolean
+reapply_bridge_vlans(NMDevice *self, gboolean on_controller, GPtrArray *vlans, guint16 default_pvid)
+{
+    gs_free NMPlatformBridgeVlan *setting_vlans = NULL;
+    guint                         num_setting_vlans;
+
+    setting_vlans = setting_vlans_to_platform(vlans, &num_setting_vlans);
+    /* During a regular activation, we first set the default_pvid on the bridge
+     * (which creates the PVID VLAN on the port) and then add the VLANs on the port.
+     * This ensures that the PVID VLAN is inherited from the bridge, but it's
+     * overridden if the port specifies one.
+     * If the profile doesn't list the VLAN for the bridge's default PVID,
+     * add it to the desired list so reapply won't remove it. */
+    setting_vlans = merge_bridge_vlan_default_pvid(setting_vlans, &num_setting_vlans, default_pvid);
+
+    return nm_platform_link_sync_bridge_vlans(nm_device_get_platform(self),
+                                              nm_device_get_ifindex(self),
+                                              on_controller,
+                                              setting_vlans,
+                                              num_setting_vlans);
 }
 
 static gboolean
@@ -741,42 +786,47 @@ bridge_set_vlan_options(NMDevice *device, NMSettingBridge *s_bridge, gboolean is
 
     self->vlan_configured = TRUE;
 
-    if (!is_reapply || is_bridge_pvid_changed(device, s_bridge)) {
-        /* Filtering must be disabled to change the default PVID.
-         * Clear the default PVID so that we later can force the re-creation of
-         * default PVID VLANs by writing the option again. */
+    g_object_get(s_bridge, NM_SETTING_BRIDGE_VLANS, &vlans, NULL);
+    pvid = nm_setting_bridge_get_vlan_default_pvid(s_bridge);
+    if (is_reapply) {
+        const NMPlatformLnkBridge *lnk;
 
-        if (is_reapply) {
-            _LOGD(LOGD_BRIDGE, "default_pvid is changed, resetting bridge VLAN filtering");
-        }
+        nm_platform_link_refresh(plat, ifindex);
+        lnk = nm_platform_link_get_lnk_bridge(plat, ifindex, NULL);
+        /* If filtering and the default PVID match, reapply only VLAN membership. */
+        if (lnk && lnk->vlan_filtering && lnk->default_pvid == pvid)
+            return reapply_bridge_vlans(device, FALSE, vlans, pvid);
 
+        _LOGD(LOGD_BRIDGE, "resetting bridge VLANs to apply filtering and the default PVID");
+    }
+
+    /* Filtering must be disabled to change the default PVID.
+     * Clear the default PVID so that we later can force the re-creation of
+     * default PVID VLANs by writing the option again. */
+    nm_platform_link_set_bridge_info(
+        plat,
+        ifindex,
+        &((NMPlatformLinkSetBridgeInfoData) {.vlan_filtering_has    = TRUE,
+                                             .vlan_filtering_val    = FALSE,
+                                             .vlan_default_pvid_has = TRUE,
+                                             .vlan_default_pvid_val = 0}));
+
+    /* Clear all existing VLANs */
+    if (!nm_platform_link_clear_bridge_vlans(plat, ifindex, FALSE))
+        return FALSE;
+
+    /* Now set the default PVID. After this point the kernel creates
+     * a PVID VLAN on each port, including the bridge itself. */
+    if (pvid) {
         nm_platform_link_set_bridge_info(
             plat,
             ifindex,
-            &((NMPlatformLinkSetBridgeInfoData) {.vlan_filtering_has    = TRUE,
-                                                 .vlan_filtering_val    = FALSE,
-                                                 .vlan_default_pvid_has = TRUE,
-                                                 .vlan_default_pvid_val = 0}));
-
-        /* Clear all existing VLANs */
-        if (!nm_platform_link_clear_bridge_vlans(plat, ifindex, FALSE))
-            return FALSE;
-
-        /* Now set the default PVID. After this point the kernel creates
-         * a PVID VLAN on each port, including the bridge itself. */
-        pvid = nm_setting_bridge_get_vlan_default_pvid(s_bridge);
-        if (pvid) {
-            nm_platform_link_set_bridge_info(
-                plat,
-                ifindex,
-                &((NMPlatformLinkSetBridgeInfoData) {.vlan_default_pvid_has = TRUE,
-                                                     .vlan_default_pvid_val = pvid}));
-        }
+            &((NMPlatformLinkSetBridgeInfoData) {.vlan_default_pvid_has = TRUE,
+                                                 .vlan_default_pvid_val = pvid}));
     }
 
     /* Create VLANs only after setting the default PVID, so that
      * any PVID VLAN overrides the bridge's default PVID. */
-    g_object_get(s_bridge, NM_SETTING_BRIDGE_VLANS, &vlans, NULL);
     plat_vlans = setting_vlans_to_platform(vlans, &num_vlans);
     if (plat_vlans
         && !nm_platform_link_change_bridge_vlans(plat, ifindex, FALSE, TRUE, plat_vlans, num_vlans))
@@ -792,65 +842,14 @@ bridge_set_vlan_options(NMDevice *device, NMSettingBridge *s_bridge, gboolean is
     return TRUE;
 }
 
-static NMPlatformBridgeVlan *
-merge_bridge_vlan_default_pvid(NMPlatformBridgeVlan *vlans, guint *num_vlans, guint default_pvid)
-{
-    NMPlatformBridgeVlan *vlan;
-    gboolean              has_pvid = FALSE;
-    guint                 i;
-
-    if (default_pvid == 0) {
-        /* default_pvid=0 means that the default PVID is disabled. No need to merge it. */
-        return vlans;
-    }
-
-    for (i = 0; i < *num_vlans; i++) {
-        if (vlans[i].pvid) {
-            has_pvid = TRUE;
-            break;
-        }
-    }
-
-    /* search if the list of VLANs already contains the default PVID */
-    vlan = NULL;
-    for (i = 0; i < *num_vlans; i++) {
-        if (default_pvid >= vlans[i].vid_start && default_pvid <= vlans[i].vid_end) {
-            vlan = &vlans[i];
-            break;
-        }
-    }
-
-    if (!vlan) {
-        /* VLAN id not found, append the default PVID at the end.
-         * Set the PVID flag only if the port didn't have one. */
-        vlans = g_realloc_n(vlans, *num_vlans + 1, sizeof(NMPlatformBridgeVlan));
-        (*num_vlans)++;
-        vlans[*num_vlans - 1] = (NMPlatformBridgeVlan) {
-            .vid_start = default_pvid,
-            .vid_end   = default_pvid,
-            .untagged  = TRUE,
-            .pvid      = !has_pvid,
-        };
-    }
-
-    return vlans;
-}
-
 void
 nm_device_reapply_bridge_port_properties(NMDevice *device)
 {
-    NMDevice                     *self = device; /* for logging */
-    NMSettingBridgePort          *s_bridge_port;
-    NMDevice                     *controller;
-    NMSettingBridge              *s_bridge;
-    gs_unref_ptrarray GPtrArray  *tmp_vlans         = NULL;
-    gs_free NMPlatformBridgeVlan *setting_vlans     = NULL;
-    gs_free NMPlatformBridgeVlan *plat_vlans        = NULL;
-    guint                         num_setting_vlans = 0;
-    guint                         num_plat_vlans    = 0;
-    NMPlatform                   *plat;
-    int                           ifindex;
-    gboolean                      do_reapply;
+    NMSettingBridgePort         *s_bridge_port;
+    NMDevice                    *controller;
+    NMSettingBridge             *s_bridge;
+    gs_unref_ptrarray GPtrArray *vlans        = NULL;
+    guint16                      default_pvid = 0;
 
     s_bridge_port = nm_device_get_applied_setting(device, NM_TYPE_SETTING_BRIDGE_PORT);
     if (!s_bridge_port)
@@ -867,52 +866,10 @@ nm_device_reapply_bridge_port_properties(NMDevice *device)
         return;
 
     if (nm_setting_bridge_get_vlan_filtering(s_bridge)) {
-        g_object_get(s_bridge_port, NM_SETTING_BRIDGE_PORT_VLANS, &tmp_vlans, NULL);
-        setting_vlans = setting_vlans_to_platform(tmp_vlans, &num_setting_vlans);
-
-        /* During a regular activation, we first set the default_pvid on the bridge
-        * (which creates the PVID VLAN on the port) and then add the VLANs on the port.
-        * This ensures that the PVID VLAN is inherited from the bridge, but it's
-        * overridden if the port specifies one.
-        * During a reapply on the port, we are not going to touch the bridge and
-        * so we need to merge manually the PVID from the bridge with the port VLANs. */
-        setting_vlans =
-            merge_bridge_vlan_default_pvid(setting_vlans,
-                                           &num_setting_vlans,
-                                           nm_setting_bridge_get_vlan_default_pvid(s_bridge));
+        g_object_get(s_bridge_port, NM_SETTING_BRIDGE_PORT_VLANS, &vlans, NULL);
+        default_pvid = nm_setting_bridge_get_vlan_default_pvid(s_bridge);
     }
-
-    plat    = nm_device_get_platform(device);
-    ifindex = nm_device_get_ifindex(device);
-
-    if (!nm_platform_link_get_bridge_vlans(plat, ifindex, &plat_vlans, &num_plat_vlans)) {
-        _LOGD(LOGD_DEVICE, "reapply-bridge-port-vlans: can't get current VLANs from platform");
-        do_reapply = TRUE;
-    } else {
-        nmp_utils_bridge_vlan_normalize(setting_vlans, &num_setting_vlans);
-        nmp_utils_bridge_vlan_normalize(plat_vlans, &num_plat_vlans);
-        if (!nmp_utils_bridge_normalized_vlans_equal(setting_vlans,
-                                                     num_setting_vlans,
-                                                     plat_vlans,
-                                                     num_plat_vlans)) {
-            _LOGD(LOGD_DEVICE, "reapply-bridge-port-vlans: VLANs in platform need reapply");
-            do_reapply = TRUE;
-        } else {
-            _LOGD(LOGD_DEVICE, "reapply-bridge-port-vlans: VLANs in platform didn't change");
-            do_reapply = FALSE;
-        }
-    }
-
-    if (do_reapply) {
-        nm_platform_link_clear_bridge_vlans(plat, ifindex, TRUE);
-        if (num_setting_vlans > 0)
-            nm_platform_link_change_bridge_vlans(plat,
-                                                 ifindex,
-                                                 TRUE,
-                                                 TRUE,
-                                                 setting_vlans,
-                                                 num_setting_vlans);
-    }
+    reapply_bridge_vlans(device, TRUE, vlans, default_pvid);
 }
 
 static void
