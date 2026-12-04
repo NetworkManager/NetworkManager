@@ -54,6 +54,10 @@ _t_init_global_state(void)
      * Another advantage of shifting is, that this way we make use of the whole 31 bit
      * range of signed int, before the time stamp for nm_utils_get_monotonic_timestamp_sec()
      * wraps (~68 years).
+     *
+     * Note that the offset is positive (+1) when we initialize during the
+     * first second of CLOCK_BOOTTIME (tv_sec == 0). This happens on systems
+     * that start NetworkManager that early.
      **/
     offset_sec = (-((gint64) tp.tv_sec)) + 1;
 
@@ -248,15 +252,19 @@ nm_utils_monotonic_timestamp_as_boottime(gint64 timestamp, gint64 timestamp_nsec
 
     p = _t_get_global_state();
 
-    nm_assert(p->offset_sec <= 0);
+    nm_assert(p->offset_sec <= 1);
 
     /* calculate the offset of monotonic-timestamp to boottime. offset_s is <= 1. */
     offset = p->offset_sec * (NM_UTILS_NSEC_PER_SEC / timestamp_nsec_per_tick);
 
-    nm_assert(offset <= 0 && offset > G_MININT64);
+    nm_assert(offset <= (NM_UTILS_NSEC_PER_SEC / timestamp_nsec_per_tick) && offset > G_MININT64);
 
-    /* check for overflow (note that offset is non-positive). */
-    g_return_val_if_fail(timestamp < G_MAXINT64 + offset, G_MAXINT64);
+    /* check for overflow. The offset is only positive if we got initialized
+     * during the first second of boottime. */
+    if (offset <= 0)
+        g_return_val_if_fail(timestamp < G_MAXINT64 + offset, G_MAXINT64);
+    else
+        g_return_val_if_fail(timestamp >= G_MININT64 + offset, G_MININT64);
 
     return timestamp - offset;
 }
@@ -294,20 +302,22 @@ nm_utils_monotonic_timestamp_from_boottime(guint64 boottime, gint64 timestamp_ns
 
     p = _t_get_global_state();
 
-    nm_assert(p->offset_sec <= 0);
+    nm_assert(p->offset_sec <= 1);
 
     /* calculate the offset of monotonic-timestamp to boottime. offset_s is <= 1. */
     offset = p->offset_sec * (NM_UTILS_NSEC_PER_SEC / timestamp_nsec_per_tick);
 
-    nm_assert(offset <= 0 && offset > G_MININT64);
+    nm_assert(offset <= (NM_UTILS_NSEC_PER_SEC / timestamp_nsec_per_tick) && offset > G_MININT64);
 
     if (boottime >= (guint64) G_MAXINT64) {
         /* This indicates infinity. We keep it at such. */
         return G_MAXINT64;
     }
 
-    /* Note that overflow cannot happen, because bootime is non-negative, and
-     * offset is non-positive. */
+    /* boottime is non-negative, so overflow can only happen if offset is
+     * positive (if we got initialized during the first second of boottime). */
+    if (offset > 0 && (gint64) boottime > G_MAXINT64 - offset)
+        return G_MAXINT64;
 
     return (gint64) boottime + offset;
 }
