@@ -9963,27 +9963,26 @@ nla_put_failure:
 }
 
 static gboolean
-link_set_bridge_vlans(NMPlatform                 *platform,
-                      int                         ifindex,
-                      gboolean                    on_controller,
-                      const NMPlatformBridgeVlan *vlans,
-                      guint                       num_vlans)
+link_change_bridge_vlans(NMPlatform                 *platform,
+                         int                         ifindex,
+                         gboolean                    on_controller,
+                         gboolean                    add,
+                         const NMPlatformBridgeVlan *vlans,
+                         guint                       num_vlans)
 {
     nm_auto_nlmsg struct nl_msg *nlmsg = NULL;
     struct nlattr               *list;
     struct bridge_vlan_info      vinfo = {};
     guint                        i;
-    size_t                       buflen = 0;
+    size_t                       buflen;
 
-    nm_assert(num_vlans == 0 || vlans);
+    nm_assert(num_vlans > 0 && vlans);
 
-    if (num_vlans > 0) {
-        /* A long list of VLAN ranges can exceed the default one-page buffer. */
-        buflen = sizeof(struct ifinfomsg) + nla_total_size(0) + nla_total_size(sizeof(guint16))
-                 + num_vlans * 2 * nla_total_size(sizeof(vinfo));
-    }
+    /* A long list of VLAN ranges can exceed the default one-page buffer. */
+    buflen = sizeof(struct ifinfomsg) + nla_total_size(0) + nla_total_size(sizeof(guint16))
+             + num_vlans * 2 * nla_total_size(sizeof(vinfo));
 
-    nlmsg = _nl_msg_new_link_full(num_vlans > 0 ? RTM_SETLINK : RTM_DELLINK,
+    nlmsg = _nl_msg_new_link_full(add ? RTM_SETLINK : RTM_DELLINK,
                                   0,
                                   ifindex,
                                   NULL,
@@ -9992,7 +9991,7 @@ link_set_bridge_vlans(NMPlatform                 *platform,
                                   0,
                                   buflen);
     if (!nlmsg)
-        g_return_val_if_reached(-NME_BUG);
+        g_return_val_if_reached(FALSE);
 
     if (!(list = nla_nest_start(nlmsg, IFLA_AF_SPEC)))
         goto nla_put_failure;
@@ -10001,37 +10000,26 @@ link_set_bridge_vlans(NMPlatform                 *platform,
                 IFLA_BRIDGE_FLAGS,
                 on_controller ? BRIDGE_FLAGS_CONTROLLER : BRIDGE_FLAGS_SELF);
 
-    if (num_vlans > 0) {
-        /* Add VLANs */
-        for (i = 0; i < num_vlans; i++) {
-            const NMPlatformBridgeVlan *vlan     = &vlans[i];
-            gboolean                    is_range = vlan->vid_start != vlan->vid_end;
+    for (i = 0; i < num_vlans; i++) {
+        const NMPlatformBridgeVlan *vlan     = &vlans[i];
+        gboolean                    is_range = vlan->vid_start != vlan->vid_end;
 
-            vinfo.vid   = vlan->vid_start;
-            vinfo.flags = is_range ? BRIDGE_VLAN_INFO_RANGE_BEGIN : 0;
+        vinfo.vid   = vlan->vid_start;
+        vinfo.flags = is_range ? BRIDGE_VLAN_INFO_RANGE_BEGIN : 0;
 
-            if (vlan->untagged)
-                vinfo.flags |= BRIDGE_VLAN_INFO_UNTAGGED;
-            if (vlan->pvid)
-                vinfo.flags |= BRIDGE_VLAN_INFO_PVID;
+        if (add && vlan->untagged)
+            vinfo.flags |= BRIDGE_VLAN_INFO_UNTAGGED;
+        if (add && vlan->pvid)
+            vinfo.flags |= BRIDGE_VLAN_INFO_PVID;
 
+        NLA_PUT(nlmsg, IFLA_BRIDGE_VLAN_INFO, sizeof(vinfo), &vinfo);
+
+        if (is_range) {
+            vinfo.vid = vlan->vid_end;
+            vinfo.flags &= ~BRIDGE_VLAN_INFO_RANGE_BEGIN;
+            vinfo.flags |= BRIDGE_VLAN_INFO_RANGE_END;
             NLA_PUT(nlmsg, IFLA_BRIDGE_VLAN_INFO, sizeof(vinfo), &vinfo);
-
-            if (is_range) {
-                vinfo.vid   = vlan->vid_end;
-                vinfo.flags = BRIDGE_VLAN_INFO_RANGE_END;
-                NLA_PUT(nlmsg, IFLA_BRIDGE_VLAN_INFO, sizeof(vinfo), &vinfo);
-            }
         }
-    } else {
-        /* Flush existing VLANs */
-        vinfo.vid   = 1;
-        vinfo.flags = BRIDGE_VLAN_INFO_RANGE_BEGIN;
-        NLA_PUT(nlmsg, IFLA_BRIDGE_VLAN_INFO, sizeof(vinfo), &vinfo);
-
-        vinfo.vid   = 4094;
-        vinfo.flags = BRIDGE_VLAN_INFO_RANGE_END;
-        NLA_PUT(nlmsg, IFLA_BRIDGE_VLAN_INFO, sizeof(vinfo), &vinfo);
     }
 
     nla_nest_end(nlmsg, list);
@@ -12952,7 +12940,7 @@ nm_linux_platform_class_init(NMLinuxPlatformClass *klass)
     platform_class->link_set_name                      = link_set_name;
     platform_class->link_set_sriov_params_async        = link_set_sriov_params_async;
     platform_class->link_set_sriov_vfs                 = link_set_sriov_vfs;
-    platform_class->link_set_bridge_vlans              = link_set_bridge_vlans;
+    platform_class->link_change_bridge_vlans           = link_change_bridge_vlans;
     platform_class->link_get_bridge_vlans              = link_get_bridge_vlans;
     platform_class->link_set_bridge_info               = link_set_bridge_info;
 

@@ -2115,33 +2115,217 @@ nm_platform_link_set_sriov_vfs(NMPlatform *self, int ifindex, const NMPlatformVF
 }
 
 gboolean
-nm_platform_link_set_bridge_vlans(NMPlatform                 *self,
-                                  int                         ifindex,
-                                  gboolean                    on_controller,
-                                  const NMPlatformBridgeVlan *vlans,
-                                  guint                       num_vlans)
+nm_platform_link_change_bridge_vlans(NMPlatform                 *self,
+                                     int                         ifindex,
+                                     gboolean                    on_controller,
+                                     gboolean                    add,
+                                     const NMPlatformBridgeVlan *vlans,
+                                     guint                       num_vlans)
 {
     guint i;
     _CHECK_SELF(self, klass, FALSE);
 
     g_return_val_if_fail(ifindex > 0, FALSE);
+    g_return_val_if_fail(num_vlans > 0 && vlans, FALSE);
 
     if (_LOGD_ENABLED()) {
         _LOG3D("link: %s bridge VLANs on %s",
-               vlans ? "setting" : "clearing",
+               add ? "setting" : "deleting",
                on_controller ? "controller" : "self");
-        if (vlans) {
-            for (i = 0; i < num_vlans; i++) {
-                char                        sbuf[NM_UTILS_TO_STRING_BUFFER_SIZE];
-                const NMPlatformBridgeVlan *vlan = &vlans[i];
+        for (i = 0; i < num_vlans; i++) {
+            char                        sbuf[NM_UTILS_TO_STRING_BUFFER_SIZE];
+            const NMPlatformBridgeVlan *vlan = &vlans[i];
 
-                _LOG3D("link:   bridge VLAN %s",
-                       nm_platform_bridge_vlan_to_string(vlan, sbuf, sizeof(sbuf)));
-            }
+            _LOG3D("link:   bridge VLAN %s",
+                   nm_platform_bridge_vlan_to_string(vlan, sbuf, sizeof(sbuf)));
         }
     }
 
-    return klass->link_set_bridge_vlans(self, ifindex, on_controller, vlans, num_vlans);
+    return klass->link_change_bridge_vlans(self, ifindex, on_controller, add, vlans, num_vlans);
+}
+
+gboolean
+nm_platform_link_clear_bridge_vlans(NMPlatform *self, int ifindex, gboolean on_controller)
+{
+    const NMPlatformBridgeVlan all = {.vid_start = 1, .vid_end = 4094};
+
+    return nm_platform_link_change_bridge_vlans(self, ifindex, on_controller, FALSE, &all, 1);
+}
+
+static NMPlatformBridgeVlan *
+bridge_vlan_find_pvid(NMPlatformBridgeVlan *vlans, guint num_vlans)
+{
+    for (guint i = 0; i < num_vlans; i++) {
+        if (vlans[i].pvid)
+            return &vlans[i];
+    }
+    return NULL;
+}
+
+/* Both lists contain sorted, non-overlapping VLAN ranges.
+ * When adding, @vlans is the requested list: add missing VLANs and update
+ * any whose PVID or untagged flag differs from the current setting.
+ * When removing, @vlans is the current list: remove only VLAN IDs that
+ * are no longer requested. */
+static GArray *
+bridge_vlan_diff_ranges(const NMPlatformBridgeVlan *vlans,
+                        guint                       num_vlans,
+                        const NMPlatformBridgeVlan *other,
+                        guint                       num_other,
+                        gboolean                    add)
+{
+    GArray *changes = g_array_new(FALSE, FALSE, sizeof(NMPlatformBridgeVlan));
+    guint   j       = 0;
+
+    for (guint i = 0; i < num_vlans; i++) {
+        NMPlatformBridgeVlan range = vlans[i];
+
+        while (j < num_other && other[j].vid_end < range.vid_start)
+            j++;
+        for (guint k = j; k < num_other && other[k].vid_start <= range.vid_end; k++) {
+            /* A VLAN with different flags needs an update but must not be deleted. */
+            if (add && (range.pvid != other[k].pvid || range.untagged != other[k].untagged))
+                continue;
+
+            if (range.vid_start < other[k].vid_start) {
+                NMPlatformBridgeVlan gap = range;
+
+                gap.vid_end = other[k].vid_start - 1;
+                g_array_append_val(changes, gap);
+            }
+            range.vid_start = other[k].vid_end + 1;
+        }
+        if (range.vid_start <= range.vid_end) {
+            /* Keep the PVID first so it can be installed before the other changes. */
+            if (add && range.pvid)
+                g_array_prepend_val(changes, range);
+            else
+                g_array_append_val(changes, range);
+        }
+    }
+    return changes;
+}
+
+/**
+ * nm_platform_link_sync_bridge_vlans:
+ * @self: the platform instance
+ * @ifindex: the bridge or port to update
+ * @on_controller: %TRUE for a port, %FALSE for the bridge itself
+ * @vlans: desired VLAN ranges, in any order, with at most one VLAN marked as PVID
+ * @num_vlans: the number of ranges, or zero to remove all VLANs
+ *
+ * Compare the kernel table with @vlans, which already includes any inherited default VLAN.
+ * Leave matching VLANs alone so they keep their per-VLAN settings.
+ * If the current table can't be read, rebuild just this link's table.
+ *
+ * Reapply used to send all additions first, which could exhaust switch VLAN slots
+ * even when the final table would fit. If VLANs must be removed, try a changed
+ * PVID before the deletions and send the remaining additions afterwards.
+ *
+ * Returns: %TRUE on success.
+ */
+gboolean
+nm_platform_link_sync_bridge_vlans(NMPlatform                 *self,
+                                   int                         ifindex,
+                                   gboolean                    on_controller,
+                                   const NMPlatformBridgeVlan *vlans,
+                                   guint                       num_vlans)
+{
+    gs_free NMPlatformBridgeVlan *current = NULL;
+    gs_free NMPlatformBridgeVlan *desired = NULL;
+    gs_unref_array GArray        *remove  = NULL;
+    gs_unref_array GArray        *add     = NULL;
+    const NMPlatformBridgeVlan   *new_pvid;
+    NMPlatformBridgeVlan         *old_pvid;
+    guint                         num_current;
+
+    _CHECK_SELF(self, klass, FALSE);
+
+    g_return_val_if_fail(ifindex > 0, FALSE);
+    g_return_val_if_fail(num_vlans == 0 || vlans, FALSE);
+
+    if (!nm_platform_link_get_bridge_vlans(self, ifindex, &current, &num_current)) {
+        _LOG3W("link: can't read bridge VLANs; clearing and reapplying them");
+        if (!nm_platform_link_clear_bridge_vlans(self, ifindex, on_controller)) {
+            _LOG3W("link: could not clear bridge VLANs after the table read failed");
+            return FALSE;
+        }
+        /* If no VLANs are wanted, the clear is enough. */
+        if (num_vlans == 0)
+            return TRUE;
+        if (!nm_platform_link_change_bridge_vlans(self,
+                                                  ifindex,
+                                                  on_controller,
+                                                  TRUE,
+                                                  vlans,
+                                                  num_vlans)) {
+            _LOG3W("link: could not restore bridge VLANs after clearing the table");
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    desired = nm_memdup(vlans, sizeof(*vlans) * num_vlans);
+    nmp_utils_bridge_vlan_normalize(desired, &num_vlans);
+    nmp_utils_bridge_vlan_normalize(current, &num_current);
+    if (nmp_utils_bridge_normalized_vlans_equal(desired, num_vlans, current, num_current)) {
+        _LOG3D("link: bridge VLANs didn't change");
+        return TRUE;
+    }
+
+    /* Remove only VLANs that are no longer wanted.
+     * Collect the deletions now so we can try the new PVID before sending them. */
+    remove = bridge_vlan_diff_ranges(current, num_current, desired, num_vlans, FALSE);
+
+    /* Setting the new PVID also clears the old PVID flag in the kernel.
+     * Account for that in our copy so we don't write a retained VLAN just to clear its flag. */
+    new_pvid = bridge_vlan_find_pvid(desired, num_vlans);
+    old_pvid = bridge_vlan_find_pvid(current, num_current);
+    if (old_pvid && new_pvid && old_pvid->vid_start != new_pvid->vid_start)
+        old_pvid->pvid = FALSE;
+
+    /* Add missing VLANs and update flags on existing ones. */
+    add = bridge_vlan_diff_ranges(desired, num_vlans, current, num_current, TRUE);
+
+    if (remove->len && add->len && nm_g_array_index(add, NMPlatformBridgeVlan, 0).pvid) {
+        /* Try the new PVID before removing the old one so untagged traffic can keep flowing. */
+        if (nm_platform_link_change_bridge_vlans(self,
+                                                 ifindex,
+                                                 on_controller,
+                                                 TRUE,
+                                                 nm_g_array_data(add),
+                                                 1)) {
+            /* The PVID is already installed, so leave it out of the final write. */
+            g_array_remove_index(add, 0);
+        } else {
+            _LOG3D("link: could not set PVID %u; will retry after deleting obsolete VLANs",
+                   new_pvid->vid_start);
+        }
+    }
+
+    /* Free switch table slots before adding the remaining VLANs. */
+    if (remove->len
+        && !nm_platform_link_change_bridge_vlans(self,
+                                                 ifindex,
+                                                 on_controller,
+                                                 FALSE,
+                                                 nm_g_array_data(remove),
+                                                 remove->len)) {
+        _LOG3W("link: could not delete obsolete bridge VLANs");
+        return FALSE;
+    }
+    if (!add->len)
+        return TRUE;
+    if (!nm_platform_link_change_bridge_vlans(self,
+                                              ifindex,
+                                              on_controller,
+                                              TRUE,
+                                              nm_g_array_data(add),
+                                              add->len)) {
+        _LOG3W("link: could not add or update bridge VLANs");
+        return FALSE;
+    }
+    return TRUE;
 }
 
 gboolean

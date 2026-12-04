@@ -727,7 +727,7 @@ bridge_set_vlan_options(NMDevice *device, NMSettingBridge *s_bridge, gboolean is
                                                  .vlan_filtering_val    = FALSE,
                                                  .vlan_default_pvid_has = TRUE,
                                                  .vlan_default_pvid_val = 1}));
-        nm_platform_link_set_bridge_vlans(plat, ifindex, FALSE, NULL, 0);
+        nm_platform_link_clear_bridge_vlans(plat, ifindex, FALSE);
         return TRUE;
     }
 
@@ -759,7 +759,7 @@ bridge_set_vlan_options(NMDevice *device, NMSettingBridge *s_bridge, gboolean is
                                                  .vlan_default_pvid_val = 0}));
 
         /* Clear all existing VLANs */
-        if (!nm_platform_link_set_bridge_vlans(plat, ifindex, FALSE, NULL, 0))
+        if (!nm_platform_link_clear_bridge_vlans(plat, ifindex, FALSE))
             return FALSE;
 
         /* Now set the default PVID. After this point the kernel creates
@@ -779,7 +779,7 @@ bridge_set_vlan_options(NMDevice *device, NMSettingBridge *s_bridge, gboolean is
     g_object_get(s_bridge, NM_SETTING_BRIDGE_VLANS, &vlans, NULL);
     plat_vlans = setting_vlans_to_platform(vlans, &num_vlans);
     if (plat_vlans
-        && !nm_platform_link_set_bridge_vlans(plat, ifindex, FALSE, plat_vlans, num_vlans))
+        && !nm_platform_link_change_bridge_vlans(plat, ifindex, FALSE, TRUE, plat_vlans, num_vlans))
         return FALSE;
 
     nm_platform_link_set_bridge_info(plat,
@@ -904,13 +904,14 @@ nm_device_reapply_bridge_port_properties(NMDevice *device)
     }
 
     if (do_reapply) {
-        nm_platform_link_set_bridge_vlans(plat, ifindex, TRUE, NULL, 0);
+        nm_platform_link_clear_bridge_vlans(plat, ifindex, TRUE);
         if (num_setting_vlans > 0)
-            nm_platform_link_set_bridge_vlans(plat,
-                                              ifindex,
-                                              TRUE,
-                                              setting_vlans,
-                                              num_setting_vlans);
+            nm_platform_link_change_bridge_vlans(plat,
+                                                 ifindex,
+                                                 TRUE,
+                                                 TRUE,
+                                                 setting_vlans,
+                                                 num_setting_vlans);
     }
 }
 
@@ -1136,11 +1137,12 @@ attach_port(NMDevice                  *device,
              * (except for the default one) and so there's no need to flush. */
 
             if (plat_vlans
-                && !nm_platform_link_set_bridge_vlans(nm_device_get_platform(port),
-                                                      nm_device_get_ifindex(port),
-                                                      TRUE,
-                                                      plat_vlans,
-                                                      num_vlans))
+                && !nm_platform_link_change_bridge_vlans(nm_device_get_platform(port),
+                                                         nm_device_get_ifindex(port),
+                                                         TRUE,
+                                                         TRUE,
+                                                         plat_vlans,
+                                                         num_vlans))
                 return FALSE;
         }
 
