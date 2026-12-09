@@ -721,6 +721,405 @@ test_bridge(void)
     test_software(NM_LINK_TYPE_BRIDGE, "bridge");
 }
 
+static void
+assert_bridge_vlans(int ifindex, const NMPlatformBridgeVlan *expected, guint n_expected)
+{
+    gs_free NMPlatformBridgeVlan *actual = NULL;
+    guint                         n_actual;
+
+    g_assert(nm_platform_link_get_bridge_vlans(NM_PLATFORM_GET, ifindex, &actual, &n_actual));
+    nmp_utils_bridge_vlan_normalize(actual, &n_actual);
+    g_assert_cmpuint(n_actual, ==, n_expected);
+    for (guint i = 0; i < n_actual; i++) {
+        char a[64];
+        char b[64];
+
+        g_assert_cmpstr(nm_platform_bridge_vlan_to_string(&actual[i], a, sizeof(a)),
+                        ==,
+                        nm_platform_bridge_vlan_to_string(&expected[i], b, sizeof(b)));
+    }
+}
+
+static int
+add_vlan_bridge(void)
+{
+    const NMPlatformLinkSetBridgeInfoData info = {
+        .vlan_filtering_has    = TRUE,
+        .vlan_filtering_val    = TRUE,
+        .vlan_default_pvid_has = TRUE,
+        .vlan_default_pvid_val = 0,
+    };
+    int bridge =
+        nmtstp_link_bridge_add(NULL, FALSE, DEVICE_NAME, &nm_platform_lnk_bridge_default)->ifindex;
+
+    g_assert(nm_platform_link_set_bridge_info(NM_PLATFORM_GET, bridge, &info));
+    return bridge;
+}
+
+static void
+test_bridge_vlan_invalid_change(void)
+{
+    NMPlatform                *plat    = NM_PLATFORM_GET;
+    const NMPlatformBridgeVlan vlan    = {10, 10};
+    const int                  ifindex = BOGUS_IFINDEX;
+
+    /* An empty delete must never clear the table. */
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(num_vlans > 0 && vlans));
+    g_assert_false(nm_platform_link_change_bridge_vlans(plat, ifindex, FALSE, FALSE, NULL, 0));
+    g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(num_vlans > 0 && vlans));
+    g_assert_false(nm_platform_link_change_bridge_vlans(plat, ifindex, FALSE, FALSE, &vlan, 0));
+    g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(num_vlans > 0 && vlans));
+    g_assert_false(nm_platform_link_change_bridge_vlans(plat, ifindex, FALSE, TRUE, NULL, 1));
+    g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(ifindex > 0));
+    g_assert_false(nm_platform_link_change_bridge_vlans(plat, 0, FALSE, TRUE, &vlan, 1));
+    g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(num_vlans == 0 || vlans));
+    g_assert_false(nm_platform_link_sync_bridge_vlans(plat, ifindex, FALSE, NULL, 1));
+    g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(ifindex > 0));
+    g_assert_false(nm_platform_link_sync_bridge_vlans(plat, 0, FALSE, &vlan, 1));
+    g_test_assert_expected_messages();
+}
+
+static void
+test_bridge_vlan_changes(void)
+{
+    NMPlatform                *plat      = NM_PLATFORM_GET;
+    const NMPlatformBridgeVlan initial[] = {{1, 20, .untagged = TRUE}, {4094, 4094, .pvid = TRUE}};
+    const NMPlatformBridgeVlan tagged    = {1, 1};
+    const NMPlatformBridgeVlan remove[]  = {{13, 15, .untagged = TRUE}, {4094, 4094, .pvid = TRUE}};
+    const NMPlatformBridgeVlan remaining[] = {{1, 1},
+                                              {2, 12, .untagged = TRUE},
+                                              {16, 20, .untagged = TRUE}};
+    int                        bridge;
+    int                        port;
+
+    bridge = add_vlan_bridge();
+    port   = nmtstp_link_dummy_add(plat, FALSE, PORT_NAME)->ifindex;
+    g_assert(nm_platform_link_attach_port(plat, bridge, port));
+    g_assert(nm_platform_link_change_bridge_vlans(plat,
+                                                  bridge,
+                                                  FALSE,
+                                                  TRUE,
+                                                  initial,
+                                                  G_N_ELEMENTS(initial)));
+    g_assert(nm_platform_link_change_bridge_vlans(plat,
+                                                  port,
+                                                  TRUE,
+                                                  TRUE,
+                                                  initial,
+                                                  G_N_ELEMENTS(initial)));
+    assert_bridge_vlans(bridge, initial, G_N_ELEMENTS(initial));
+    assert_bridge_vlans(port, initial, G_N_ELEMENTS(initial));
+
+    /* Changing the port must leave the bridge VLANs alone. */
+    g_assert(nm_platform_link_change_bridge_vlans(plat, port, TRUE, TRUE, &tagged, 1));
+    g_assert(nm_platform_link_change_bridge_vlans(plat,
+                                                  port,
+                                                  TRUE,
+                                                  FALSE,
+                                                  remove,
+                                                  G_N_ELEMENTS(remove)));
+    assert_bridge_vlans(port, remaining, G_N_ELEMENTS(remaining));
+    g_assert(nm_platform_link_clear_bridge_vlans(plat, port, TRUE));
+    assert_bridge_vlans(port, NULL, 0);
+    assert_bridge_vlans(bridge, initial, G_N_ELEMENTS(initial));
+
+    g_assert(nm_platform_link_clear_bridge_vlans(plat, bridge, FALSE));
+    assert_bridge_vlans(bridge, NULL, 0);
+    nmtstp_link_delete(plat, FALSE, port, PORT_NAME, TRUE);
+    nmtstp_link_delete(plat, FALSE, bridge, DEVICE_NAME, TRUE);
+    g_assert(!nm_platform_link_change_bridge_vlans(plat, bridge, FALSE, TRUE, &tagged, 1));
+    g_assert(!nm_platform_link_clear_bridge_vlans(plat, bridge, FALSE));
+}
+
+static void
+test_bridge_vlan_large_table(void)
+{
+    NMPlatform                   *plat    = NM_PLATFORM_GET;
+    const guint                   n_vlans = 3000;
+    gs_free NMPlatformBridgeVlan *vlans   = g_new(NMPlatformBridgeVlan, n_vlans);
+    int                           bridge;
+
+    bridge = add_vlan_bridge();
+    /* Alternate flags so the kernel keeps all 3,000 entries. */
+    for (guint i = 0; i < n_vlans; i++)
+        vlans[i] = (NMPlatformBridgeVlan) {.vid_start = i + 1, .vid_end = i + 1, .untagged = i % 2};
+
+    g_assert(nm_platform_link_change_bridge_vlans(plat, bridge, FALSE, TRUE, vlans, n_vlans));
+    assert_bridge_vlans(bridge, vlans, n_vlans);
+    g_assert(nm_platform_link_change_bridge_vlans(plat, bridge, FALSE, FALSE, vlans, n_vlans));
+    assert_bridge_vlans(bridge, NULL, 0);
+    nmtstp_link_delete(plat, FALSE, bridge, DEVICE_NAME, TRUE);
+}
+
+/* Sync @vlans and check that the kernel ends up with exactly them. */
+static void
+sync_bridge_vlans(int ifindex, gboolean on_controller, const NMPlatformBridgeVlan *vlans, guint n)
+{
+    gs_free NMPlatformBridgeVlan *expected   = nm_memdup(vlans, sizeof(*vlans) * n);
+    guint                         n_expected = n;
+
+    g_assert(nm_platform_link_sync_bridge_vlans(NM_PLATFORM_GET, ifindex, on_controller, vlans, n));
+    nmp_utils_bridge_vlan_normalize(expected, &n_expected);
+    assert_bridge_vlans(ifindex, expected, n_expected);
+}
+
+static void
+test_bridge_vlan_sync_steps(int ifindex, gboolean on_controller)
+{
+    const NMPlatformBridgeVlan initial[]  = {{10, 10, .pvid = TRUE, .untagged = TRUE}, {20, 20}};
+    const NMPlatformBridgeVlan pvid_new[] = {{20, 20}, {30, 30, .pvid = TRUE, .untagged = TRUE}};
+    const NMPlatformBridgeVlan pvid_old[] = {{20, 20, .pvid = TRUE, .untagged = TRUE}, {30, 30}};
+    const NMPlatformBridgeVlan unsorted[] = {{40, 50},
+                                             {20, 20, .pvid = TRUE, .untagged = TRUE},
+                                             {5, 5, .untagged = TRUE}};
+    const NMPlatformBridgeVlan hole[]     = {{5, 5, .untagged = TRUE},
+                                             {20, 20, .pvid = TRUE, .untagged = TRUE},
+                                             {40, 44},
+                                             {47, 50}};
+    const NMPlatformBridgeVlan flags[]    = {{5, 5},
+                                             {20, 20, .pvid = TRUE, .untagged = TRUE},
+                                             {40, 41},
+                                             {42, 42, .untagged = TRUE},
+                                             {43, 44},
+                                             {47, 50}};
+
+    sync_bridge_vlans(ifindex, on_controller, initial, G_N_ELEMENTS(initial));
+
+    /* The PVID moves to a new VLAN while its old VLAN goes away. */
+    sync_bridge_vlans(ifindex, on_controller, pvid_new, G_N_ELEMENTS(pvid_new));
+
+    /* The PVID moves to a VLAN that already exists. */
+    sync_bridge_vlans(ifindex, on_controller, pvid_old, G_N_ELEMENTS(pvid_old));
+
+    sync_bridge_vlans(ifindex, on_controller, unsorted, G_N_ELEMENTS(unsorted));
+
+    /* Removing VLANs from the middle of a range leaves a hole. */
+    sync_bridge_vlans(ifindex, on_controller, hole, G_N_ELEMENTS(hole));
+
+    /* Only the flags of some VLANs change. */
+    sync_bridge_vlans(ifindex, on_controller, flags, G_N_ELEMENTS(flags));
+
+    /* Syncing the same VLANs again changes nothing. */
+    sync_bridge_vlans(ifindex, on_controller, flags, G_N_ELEMENTS(flags));
+
+    sync_bridge_vlans(ifindex, on_controller, NULL, 0);
+}
+
+static void
+test_bridge_vlan_sync_random(int ifindex, gboolean on_controller)
+{
+    NMPlatformBridgeVlan vlans[12];
+    guint                n;
+    guint                i;
+    guint16              vid;
+
+    for (i = 0; i < 100; i++) {
+        n = 0;
+        for (vid = 1; vid <= G_N_ELEMENTS(vlans); vid++) {
+            /* Leave out about a third of the VLANs. */
+            if (nmtst_get_rand_uint32() % 3 == 0)
+                continue;
+            vlans[n++] = (NMPlatformBridgeVlan) {
+                .vid_start = vid,
+                .vid_end   = vid,
+                .untagged  = nmtst_get_rand_bool(),
+            };
+        }
+        if (n > 0 && nmtst_get_rand_uint32() % 4 != 0)
+            vlans[nmtst_get_rand_uint32() % n].pvid = TRUE;
+
+        sync_bridge_vlans(ifindex, on_controller, vlans, n);
+    }
+    sync_bridge_vlans(ifindex, on_controller, NULL, 0);
+}
+
+static void
+test_bridge_vlan_sync(void)
+{
+    const NMPlatformBridgeVlan keep = {77, 77};
+    NMPlatform                *plat = NM_PLATFORM_GET;
+    int                        bridge;
+    int                        port;
+
+    bridge = add_vlan_bridge();
+    port   = nmtstp_link_dummy_add(plat, FALSE, PORT_NAME)->ifindex;
+    g_assert(nm_platform_link_attach_port(plat, bridge, port));
+
+    sync_bridge_vlans(bridge, FALSE, &keep, 1);
+    test_bridge_vlan_sync_steps(port, TRUE);
+    test_bridge_vlan_sync_random(port, TRUE);
+
+    /* Syncing the port must not have touched the bridge's own VLANs. */
+    assert_bridge_vlans(bridge, &keep, 1);
+
+    sync_bridge_vlans(port, TRUE, &keep, 1);
+    test_bridge_vlan_sync_steps(bridge, FALSE);
+    test_bridge_vlan_sync_random(bridge, FALSE);
+    assert_bridge_vlans(port, &keep, 1);
+
+    nmtstp_link_delete(plat, FALSE, port, PORT_NAME, TRUE);
+    nmtstp_link_delete(plat, FALSE, bridge, DEVICE_NAME, TRUE);
+}
+
+typedef struct {
+    const char *request;
+    gboolean    fail;
+} BridgeVlanWrite;
+
+typedef struct {
+    NMPlatform             parent;
+    const BridgeVlanWrite *next_write;
+    gboolean               read_fails;
+} BridgeVlanTestPlatform;
+
+typedef NMPlatformClass BridgeVlanTestPlatformClass;
+
+static GType bridge_vlan_test_platform_get_type(void);
+G_DEFINE_TYPE(BridgeVlanTestPlatform, bridge_vlan_test_platform, NM_TYPE_PLATFORM)
+
+static const NMPlatformBridgeVlan sync_current[] = {{10, 10, .pvid = TRUE}, {20, 20}};
+
+static gboolean
+bridge_vlan_test_get(NMPlatform            *platform,
+                     int                    ifindex,
+                     NMPlatformBridgeVlan **vlans,
+                     guint                 *num_vlans)
+{
+    BridgeVlanTestPlatform *self = (BridgeVlanTestPlatform *) platform;
+
+    g_assert_cmpint(ifindex, ==, BOGUS_IFINDEX);
+    if (self->read_fails)
+        return FALSE;
+    *vlans     = nm_memdup(sync_current, sizeof(sync_current));
+    *num_vlans = G_N_ELEMENTS(sync_current);
+    return TRUE;
+}
+
+static gboolean
+bridge_vlan_test_change(NMPlatform                 *platform,
+                        int                         ifindex,
+                        gboolean                    on_controller,
+                        gboolean                    add,
+                        const NMPlatformBridgeVlan *vlans,
+                        guint                       num_vlans)
+{
+    BridgeVlanTestPlatform       *self    = (BridgeVlanTestPlatform *) platform;
+    const BridgeVlanWrite        *write   = self->next_write++;
+    nm_auto_free_gstring GString *request = g_string_new(add ? "add" : "delete");
+
+    g_assert_cmpint(ifindex, ==, BOGUS_IFINDEX);
+    g_assert_true(on_controller);
+    g_assert_nonnull(write->request);
+    for (guint i = 0; i < num_vlans; i++) {
+        NMPlatformBridgeVlan vlan = vlans[i];
+        char                 buf[64];
+
+        /* Netlink deletes identify VLANs by ID and ignore their flags. */
+        if (!add) {
+            vlan.pvid     = FALSE;
+            vlan.untagged = FALSE;
+        }
+        g_string_append_printf(request,
+                               " %s",
+                               nm_platform_bridge_vlan_to_string(&vlan, buf, sizeof(buf)));
+    }
+    g_assert_cmpstr(request->str, ==, write->request);
+    return !write->fail;
+}
+
+static void
+bridge_vlan_test_platform_init(BridgeVlanTestPlatform *self)
+{}
+
+static void
+bridge_vlan_test_platform_class_init(BridgeVlanTestPlatformClass *klass)
+{
+    klass->link_get_bridge_vlans    = bridge_vlan_test_get;
+    klass->link_change_bridge_vlans = bridge_vlan_test_change;
+}
+
+static void
+test_bridge_vlan_sync_writes(void)
+{
+    const NMPlatformBridgeVlan replace[] = {{5, 5}, {10, 10, .pvid = TRUE}};
+    const NMPlatformBridgeVlan move[]    = {{5, 5}, {20, 20}, {30, 30, .pvid = TRUE}};
+    const NMPlatformBridgeVlan retain[]  = {{10, 10}, {20, 20, .pvid = TRUE}};
+    const NMPlatformBridgeVlan grow[]    = {{5, 5}, {10, 10}, {20, 20, .pvid = TRUE}};
+    const struct {
+        const NMPlatformBridgeVlan *desired;
+        guint                       num_desired;
+        gboolean                    success;
+        BridgeVlanWrite             writes[4];
+        gboolean                    read_fails;
+    } cases[] = {
+        {sync_current, G_N_ELEMENTS(sync_current), TRUE, {}},
+        /* An ordinary replacement frees a slot before it needs one. */
+        {replace, G_N_ELEMENTS(replace), TRUE, {{"delete 20"}, {"add 5"}}},
+        /* Moving the PVID to VLAN 20 also clears the PVID flag on VLAN 10. */
+        {retain, G_N_ELEMENTS(retain), TRUE, {{"add 20 PVID"}}},
+        {retain, G_N_ELEMENTS(retain), FALSE, {{"add 20 PVID", .fail = TRUE}}},
+        /* With nothing to delete, set the PVID and add VLAN 5 in one write. */
+        {grow, G_N_ELEMENTS(grow), TRUE, {{"add 20 PVID 5"}}},
+        /* A successful early PVID write is not repeated in the final batch. */
+        {move, G_N_ELEMENTS(move), TRUE, {{"add 30 PVID"}, {"delete 10"}, {"add 5"}}},
+        /* A full switch may accept the new PVID after VLAN 10 has been removed. */
+        {move,
+         G_N_ELEMENTS(move),
+         TRUE,
+         {{"add 30 PVID", .fail = TRUE}, {"delete 10"}, {"add 30 PVID 5"}}},
+        {move,
+         G_N_ELEMENTS(move),
+         FALSE,
+         {{"add 30 PVID", .fail = TRUE}, {"delete 10", .fail = TRUE}}},
+        {move,
+         G_N_ELEMENTS(move),
+         FALSE,
+         {{"add 30 PVID", .fail = TRUE}, {"delete 10"}, {"add 30 PVID 5", .fail = TRUE}}},
+        /* If the read fails, only a successful clear may be followed by an add. */
+        {replace,
+         G_N_ELEMENTS(replace),
+         TRUE,
+         {{"delete 1-4094"}, {"add 5 10 PVID"}},
+         .read_fails = TRUE},
+        {replace,
+         G_N_ELEMENTS(replace),
+         FALSE,
+         {{"delete 1-4094", .fail = TRUE}},
+         .read_fails = TRUE},
+        {replace,
+         G_N_ELEMENTS(replace),
+         FALSE,
+         {{"delete 1-4094"}, {"add 5 10 PVID", .fail = TRUE}},
+         .read_fails = TRUE},
+        {NULL, 0, TRUE, {{"delete 1-4094"}}, .read_fails = TRUE},
+    };
+    gs_unref_object NMPlatform *plat = g_object_new(bridge_vlan_test_platform_get_type(), NULL);
+    BridgeVlanTestPlatform     *self = (BridgeVlanTestPlatform *) plat;
+
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        self->next_write = cases[i].writes;
+        self->read_fails = cases[i].read_fails;
+        g_assert_cmpint(nm_platform_link_sync_bridge_vlans(plat,
+                                                           BOGUS_IFINDEX,
+                                                           TRUE,
+                                                           cases[i].desired,
+                                                           cases[i].num_desired),
+                        ==,
+                        cases[i].success);
+        g_assert_null(self->next_write->request);
+    }
+}
+
 static int
 _system(const char *cmd)
 {
@@ -4414,9 +4813,14 @@ _nmtstp_setup_tests(void)
     g_test_add_func("/link/software/team", test_team);
     g_test_add_func("/link/software/vlan", test_vlan);
     g_test_add_func("/link/software/bridge/addr", test_bridge_addr);
+    g_test_add_func("/link/bridge-vlans/invalid-change", test_bridge_vlan_invalid_change);
+    g_test_add_func("/link/bridge-vlans/sync-writes", test_bridge_vlan_sync_writes);
 
     if (nmtstp_is_root_test()) {
         g_test_add_func("/link/external", test_external);
+        g_test_add_func("/link/bridge-vlans/changes", test_bridge_vlan_changes);
+        g_test_add_func("/link/bridge-vlans/large-table", test_bridge_vlan_large_table);
+        g_test_add_func("/link/bridge-vlans/sync", test_bridge_vlan_sync);
 
         test_software_detect_add("/link/software/detect/bridge", NM_LINK_TYPE_BRIDGE, 0);
         test_software_detect_add("/link/software/detect/geneve/0", NM_LINK_TYPE_GENEVE, 0);
