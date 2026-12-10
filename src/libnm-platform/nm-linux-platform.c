@@ -9988,7 +9988,9 @@ link_get_bridge_vlans(NMPlatform            *platform,
     if (!nlmsg)
         g_return_val_if_reached(FALSE);
 
-    nle = nl_socket_new(&sk, NETLINK_ROUTE, NL_SOCKET_FLAGS_DISABLE_MSG_PEEK, 0, 0);
+    /* Don't use DISABLE_MSG_PEEK: a fragmented VLAN table can exceed the
+     * default receive buffer, and peeking lets the buffer grow to fit it. */
+    nle = nl_socket_new(&sk, NETLINK_ROUTE, NL_SOCKET_FLAGS_NONE, 0, 0);
     if (nle < 0) {
         _LOGD("get-bridge-vlan: error opening socket: %s (%d)", nm_strerror(nle), nle);
         ret = FALSE;
