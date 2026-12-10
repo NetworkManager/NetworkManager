@@ -9973,8 +9973,15 @@ link_set_bridge_vlans(NMPlatform                 *platform,
     struct nlattr               *list;
     struct bridge_vlan_info      vinfo = {};
     guint                        i;
+    size_t                       buflen = 0;
 
     nm_assert(num_vlans == 0 || vlans);
+
+    if (num_vlans > 0) {
+        /* A long list of VLAN ranges can exceed the default one-page buffer. */
+        buflen = sizeof(struct ifinfomsg) + nla_total_size(0) + nla_total_size(sizeof(guint16))
+                 + num_vlans * 2 * nla_total_size(sizeof(vinfo));
+    }
 
     nlmsg = _nl_msg_new_link_full(num_vlans > 0 ? RTM_SETLINK : RTM_DELLINK,
                                   0,
@@ -9983,7 +9990,7 @@ link_set_bridge_vlans(NMPlatform                 *platform,
                                   AF_BRIDGE,
                                   0,
                                   0,
-                                  0);
+                                  buflen);
     if (!nlmsg)
         g_return_val_if_reached(-NME_BUG);
 
