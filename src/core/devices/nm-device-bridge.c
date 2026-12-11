@@ -13,7 +13,6 @@
 #include "NetworkManagerUtils.h"
 #include "nm-device-private.h"
 #include "libnm-platform/nm-platform.h"
-#include "libnm-platform/nm-platform-utils.h"
 #include "nm-device-factory.h"
 #include "libnm-core-aux-intern/nm-libnm-core-utils.h"
 #include "libnm-core-intern/nm-core-internal.h"
@@ -722,68 +721,11 @@ merge_bridge_vlan_default_pvid(NMPlatformBridgeVlan *vlans, guint *num_vlans, gu
     return vlans;
 }
 
-/* Both lists contain sorted, non-overlapping VLAN ranges.
- * When adding, @vlans is the requested list: add missing VLANs and update
- * any whose PVID or untagged flag differs from the current setting.
- * When removing, @vlans is the current list: remove only VLAN IDs that
- * are no longer requested. */
-static gboolean
-apply_bridge_vlan_diff(NMDevice                   *self,
-                       gboolean                    on_controller,
-                       gboolean                    add,
-                       const NMPlatformBridgeVlan *vlans,
-                       guint                       num_vlans,
-                       const NMPlatformBridgeVlan *other,
-                       guint                       num_other)
-{
-    gs_unref_array GArray *changes = g_array_new(FALSE, FALSE, sizeof(NMPlatformBridgeVlan));
-    guint                  j       = 0;
-
-    for (guint i = 0; i < num_vlans; i++) {
-        NMPlatformBridgeVlan range = vlans[i];
-
-        while (j < num_other && other[j].vid_end < range.vid_start)
-            j++;
-        for (guint k = j; k < num_other && other[k].vid_start <= range.vid_end; k++) {
-            if (add && (range.pvid != other[k].pvid || range.untagged != other[k].untagged))
-                continue;
-
-            if (range.vid_start < other[k].vid_start) {
-                NMPlatformBridgeVlan gap = range;
-
-                gap.vid_end = other[k].vid_start - 1;
-                g_array_append_val(changes, gap);
-            }
-            range.vid_start = other[k].vid_end + 1;
-        }
-        if (range.vid_start <= range.vid_end)
-            g_array_append_val(changes, range);
-    }
-
-    if (!changes->len)
-        return TRUE;
-
-    if (!nm_platform_link_change_bridge_vlans(nm_device_get_platform(self),
-                                              nm_device_get_ifindex(self),
-                                              on_controller,
-                                              add,
-                                              &nm_g_array_index(changes, NMPlatformBridgeVlan, 0),
-                                              changes->len)) {
-        _LOGW(LOGD_DEVICE, "could not %s bridge VLANs", add ? "add or update" : "remove");
-        return FALSE;
-    }
-    return TRUE;
-}
-
 static gboolean
 reapply_bridge_vlans(NMDevice *self, gboolean on_controller, GPtrArray *vlans, guint16 default_pvid)
 {
-    NMPlatform                   *plat          = nm_device_get_platform(self);
-    int                           ifindex       = nm_device_get_ifindex(self);
     gs_free NMPlatformBridgeVlan *setting_vlans = NULL;
-    gs_free NMPlatformBridgeVlan *plat_vlans    = NULL;
     guint                         num_setting_vlans;
-    guint                         num_plat_vlans;
 
     setting_vlans = setting_vlans_to_platform(vlans, &num_setting_vlans);
     /* During a regular activation, we first set the default_pvid on the bridge
@@ -794,50 +736,15 @@ reapply_bridge_vlans(NMDevice *self, gboolean on_controller, GPtrArray *vlans, g
      * add it to the desired list so reapply won't remove it. */
     setting_vlans = merge_bridge_vlan_default_pvid(setting_vlans, &num_setting_vlans, default_pvid);
 
-    if (!nm_platform_link_get_bridge_vlans(plat, ifindex, &plat_vlans, &num_plat_vlans)) {
-        _LOGW(LOGD_DEVICE,
-              "reapply-bridge-vlans: can't read current VLANs; clearing the table and "
-              "reapplying the configured VLANs");
-        if (!nm_platform_link_clear_bridge_vlans(plat, ifindex, on_controller))
-            return FALSE;
-        /* If no VLANs are wanted, the clear is enough. */
-        if (num_setting_vlans == 0)
-            return TRUE;
-        return nm_platform_link_change_bridge_vlans(plat,
-                                                    ifindex,
-                                                    on_controller,
-                                                    TRUE,
-                                                    setting_vlans,
-                                                    num_setting_vlans);
-    }
-    nmp_utils_bridge_vlan_normalize(setting_vlans, &num_setting_vlans);
-    nmp_utils_bridge_vlan_normalize(plat_vlans, &num_plat_vlans);
-    if (nmp_utils_bridge_normalized_vlans_equal(setting_vlans,
-                                                num_setting_vlans,
-                                                plat_vlans,
-                                                num_plat_vlans)) {
-        _LOGD(LOGD_DEVICE, "reapply-bridge-vlans: VLANs in platform didn't change");
-        return TRUE;
-    }
-
-    /* Add missing VLANs and update flags on existing ones. */
-    if (!apply_bridge_vlan_diff(self,
-                                on_controller,
-                                TRUE,
-                                setting_vlans,
-                                num_setting_vlans,
-                                plat_vlans,
-                                num_plat_vlans))
+    if (!nm_platform_link_sync_bridge_vlans(nm_device_get_platform(self),
+                                            nm_device_get_ifindex(self),
+                                            on_controller,
+                                            setting_vlans,
+                                            num_setting_vlans)) {
+        _LOGW(LOGD_DEVICE, "reapply-bridge-vlans: could not update the bridge VLANs");
         return FALSE;
-
-    /* Remove only VLANs that are no longer wanted. */
-    return apply_bridge_vlan_diff(self,
-                                  on_controller,
-                                  FALSE,
-                                  plat_vlans,
-                                  num_plat_vlans,
-                                  setting_vlans,
-                                  num_setting_vlans);
+    }
+    return TRUE;
 }
 
 static gboolean
