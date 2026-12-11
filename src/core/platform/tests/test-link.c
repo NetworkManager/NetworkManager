@@ -779,6 +779,14 @@ test_bridge_vlan_invalid_change(void)
     NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(ifindex > 0));
     g_assert_false(nm_platform_link_change_bridge_vlans(plat, 0, FALSE, TRUE, &vlan, 1));
     g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(num_vlans == 0 || vlans));
+    g_assert_false(nm_platform_link_sync_bridge_vlans(plat, ifindex, FALSE, NULL, 1));
+    g_test_assert_expected_messages();
+
+    NMTST_EXPECT_LIBNM_CRITICAL(NMTST_G_RETURN_MSG(ifindex > 0));
+    g_assert_false(nm_platform_link_sync_bridge_vlans(plat, 0, FALSE, &vlan, 1));
+    g_test_assert_expected_messages();
 }
 
 static void
@@ -850,6 +858,112 @@ test_bridge_vlan_large_table(void)
     assert_bridge_vlans(bridge, vlans, n_vlans);
     g_assert(nm_platform_link_change_bridge_vlans(plat, bridge, FALSE, FALSE, vlans, n_vlans));
     assert_bridge_vlans(bridge, NULL, 0);
+    nmtstp_link_delete(plat, FALSE, bridge, DEVICE_NAME, TRUE);
+}
+
+/* Sync @vlans and check that the kernel ends up with exactly them. */
+static void
+sync_bridge_vlans(int ifindex, gboolean on_controller, const NMPlatformBridgeVlan *vlans, guint n)
+{
+    gs_free NMPlatformBridgeVlan *expected   = nm_memdup(vlans, sizeof(*vlans) * n);
+    guint                         n_expected = n;
+
+    g_assert(nm_platform_link_sync_bridge_vlans(NM_PLATFORM_GET, ifindex, on_controller, vlans, n));
+    nmp_utils_bridge_vlan_normalize(expected, &n_expected);
+    assert_bridge_vlans(ifindex, expected, n_expected);
+}
+
+static void
+test_bridge_vlan_sync_steps(int ifindex, gboolean on_controller)
+{
+    const NMPlatformBridgeVlan initial[]  = {{10, 10, .pvid = TRUE, .untagged = TRUE}, {20, 20}};
+    const NMPlatformBridgeVlan pvid_new[] = {{20, 20}, {30, 30, .pvid = TRUE, .untagged = TRUE}};
+    const NMPlatformBridgeVlan pvid_old[] = {{20, 20, .pvid = TRUE, .untagged = TRUE}, {30, 30}};
+    const NMPlatformBridgeVlan unsorted[] = {{40, 50},
+                                             {20, 20, .pvid = TRUE, .untagged = TRUE},
+                                             {5, 5, .untagged = TRUE}};
+    const NMPlatformBridgeVlan hole[]     = {{5, 5, .untagged = TRUE},
+                                             {20, 20, .pvid = TRUE, .untagged = TRUE},
+                                             {40, 44},
+                                             {47, 50}};
+    const NMPlatformBridgeVlan flags[]    = {{5, 5},
+                                             {20, 20, .pvid = TRUE, .untagged = TRUE},
+                                             {40, 41},
+                                             {42, 42, .untagged = TRUE},
+                                             {43, 44},
+                                             {47, 50}};
+
+    sync_bridge_vlans(ifindex, on_controller, initial, G_N_ELEMENTS(initial));
+
+    /* The PVID moves to a new VLAN while its old VLAN goes away. */
+    sync_bridge_vlans(ifindex, on_controller, pvid_new, G_N_ELEMENTS(pvid_new));
+
+    /* The PVID moves to a VLAN that already exists. */
+    sync_bridge_vlans(ifindex, on_controller, pvid_old, G_N_ELEMENTS(pvid_old));
+
+    sync_bridge_vlans(ifindex, on_controller, unsorted, G_N_ELEMENTS(unsorted));
+
+    /* Removing VLANs from the middle of a range leaves a hole. */
+    sync_bridge_vlans(ifindex, on_controller, hole, G_N_ELEMENTS(hole));
+
+    /* Only the flags of some VLANs change. */
+    sync_bridge_vlans(ifindex, on_controller, flags, G_N_ELEMENTS(flags));
+
+    /* Syncing the same VLANs again changes nothing. */
+    sync_bridge_vlans(ifindex, on_controller, flags, G_N_ELEMENTS(flags));
+
+    sync_bridge_vlans(ifindex, on_controller, NULL, 0);
+}
+
+static void
+test_bridge_vlan_sync_random(int ifindex, gboolean on_controller)
+{
+    NMPlatformBridgeVlan vlans[12];
+    guint                n;
+    guint                i;
+    guint16              vid;
+
+    for (i = 0; i < 100; i++) {
+        n = 0;
+        for (vid = 1; vid <= G_N_ELEMENTS(vlans); vid++) {
+            /* Leave out about a third of the VLANs. */
+            if (nmtst_get_rand_uint32() % 3 == 0)
+                continue;
+            vlans[n++] = (NMPlatformBridgeVlan) {
+                .vid_start = vid,
+                .vid_end   = vid,
+                .untagged  = nmtst_get_rand_bool(),
+            };
+        }
+        if (n > 0 && nmtst_get_rand_uint32() % 4 != 0)
+            vlans[nmtst_get_rand_uint32() % n].pvid = TRUE;
+
+        sync_bridge_vlans(ifindex, on_controller, vlans, n);
+    }
+    sync_bridge_vlans(ifindex, on_controller, NULL, 0);
+}
+
+static void
+test_bridge_vlan_sync(void)
+{
+    NMPlatform *plat = NM_PLATFORM_GET;
+    int         bridge;
+    int         port;
+
+    bridge = add_vlan_bridge();
+    port   = nmtstp_link_dummy_add(plat, FALSE, PORT_NAME)->ifindex;
+    g_assert(nm_platform_link_attach_port(plat, bridge, port));
+
+    test_bridge_vlan_sync_steps(port, TRUE);
+    test_bridge_vlan_sync_random(port, TRUE);
+
+    /* Syncing the port must not have touched the bridge's own VLANs. */
+    assert_bridge_vlans(bridge, NULL, 0);
+
+    test_bridge_vlan_sync_steps(bridge, FALSE);
+    test_bridge_vlan_sync_random(bridge, FALSE);
+
+    nmtstp_link_delete(plat, FALSE, port, PORT_NAME, TRUE);
     nmtstp_link_delete(plat, FALSE, bridge, DEVICE_NAME, TRUE);
 }
 
@@ -4552,6 +4666,7 @@ _nmtstp_setup_tests(void)
         g_test_add_func("/link/external", test_external);
         g_test_add_func("/link/bridge-vlans/changes", test_bridge_vlan_changes);
         g_test_add_func("/link/bridge-vlans/large-table", test_bridge_vlan_large_table);
+        g_test_add_func("/link/bridge-vlans/sync", test_bridge_vlan_sync);
 
         test_software_detect_add("/link/software/detect/bridge", NM_LINK_TYPE_BRIDGE, 0);
         test_software_detect_add("/link/software/detect/geneve/0", NM_LINK_TYPE_GENEVE, 0);
