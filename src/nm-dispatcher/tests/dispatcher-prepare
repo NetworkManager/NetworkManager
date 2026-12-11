@@ -1,0 +1,22 @@
+[main]
+action=prepare
+expected-iface=dpdk0
+uuid=3fd2a33a-d81b-423f-ae99-e6baba742311
+id=Random Connection
+
+[device]
+state=40
+ip-interface=dpdk0
+type=26
+interface=dpdk0
+path=/org/freedesktop/NetworkManager/Devices/0
+
+[env]
+PATH=
+NM_DISPATCHER_ACTION=prepare
+CONNECTION_UUID=3fd2a33a-d81b-423f-ae99-e6baba742311
+CONNECTION_DBUS_PATH=/org/freedesktop/NetworkManager/Connections/5
+CONNECTION_ID=Random Connection
+CONNECTION_FILENAME=/src/nm-dispatcher/tests/dispatcher-prepare
+DEVICE_IFACE=dpdk0
+DEVICE_IP_IFACE=dpdk0

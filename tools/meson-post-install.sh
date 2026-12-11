@@ -24,12 +24,14 @@ for dir in "${nm_pkgconfdir}/conf.d" \
            "${nm_pkgconfdir}/dispatcher.d/no-wait.d" \
            "${nm_pkgconfdir}/dispatcher.d/pre-down.d" \
            "${nm_pkgconfdir}/dispatcher.d/pre-up.d" \
+           "${nm_pkgconfdir}/dispatcher.d/prepare.d" \
            "${nm_pkgconfdir}/dnsmasq.d" \
            "${nm_pkgconfdir}/dnsmasq-shared.d" \
            "${nm_pkglibdir}/conf.d" \
            "${nm_pkglibdir}/dispatcher.d/no-wait.d" \
            "${nm_pkglibdir}/dispatcher.d/pre-down.d" \
            "${nm_pkglibdir}/dispatcher.d/pre-up.d" \
+           "${nm_pkglibdir}/dispatcher.d/prepare.d" \
            "${nm_pkglibdir}/system-connections" \
            "${nm_pkglibdir}/VPN"; do
     mkdir -p "${DESTDIR}${dir}"

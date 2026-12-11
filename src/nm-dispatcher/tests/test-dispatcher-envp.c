@@ -568,6 +568,12 @@ test_generic(const char *file, const char *override_vpn_ip_iface)
 /*****************************************************************************/
 
 static void
+test_prepare(void)
+{
+    test_generic("dispatcher-prepare", NULL);
+}
+
+static void
 test_up(void)
 {
     test_generic("dispatcher-up", NULL);
@@ -635,6 +641,7 @@ main(int argc, char **argv)
 {
     nmtst_init(&argc, &argv, TRUE);
 
+    g_test_add_func("/dispatcher/prepare", test_prepare);
     g_test_add_func("/dispatcher/up", test_up);
     g_test_add_func("/dispatcher/down", test_down);
     g_test_add_func("/dispatcher/vpn_up", test_vpn_up);

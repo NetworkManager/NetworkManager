@@ -631,6 +631,7 @@ typedef struct _NMDevicePrivate {
 
     bool link_props_set : 1;
 
+    NMDeviceStageState stage1_dispatcher_state : 3;
     NMDeviceStageState stage1_sriov_state : 3;
 
     char *current_stable_id;
@@ -10401,6 +10402,19 @@ activation_source_invoke_or_schedule(NMDevice *self, ActivationHandleFunc func, 
 /*****************************************************************************/
 
 static void
+stage1_dispatcher_cb(NMDispatcherCallId *call_id, gpointer user_data)
+{
+    NMDevice        *self = NM_DEVICE(user_data);
+    NMDevicePrivate *priv = NM_DEVICE_GET_PRIVATE(self);
+
+    g_return_if_fail(call_id == priv->dispatcher.call_id);
+
+    priv->dispatcher.call_id      = NULL;
+    priv->stage1_dispatcher_state = NM_DEVICE_STAGE_STATE_COMPLETED;
+    nm_device_activate_schedule_stage1_device_prepare(self, FALSE);
+}
+
+static void
 controller_ready(NMDevice *self, NMActiveConnection *active)
 {
     NMDevicePrivate    *priv = NM_DEVICE_GET_PRIVATE(self);
@@ -10616,6 +10630,23 @@ activate_stage1_device_prepare(NMDevice *self)
     }
 
     nm_device_state_changed(self, NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_NONE);
+
+    if (priv->stage1_dispatcher_state != NM_DEVICE_STAGE_STATE_COMPLETED) {
+        if (priv->stage1_dispatcher_state == NM_DEVICE_STAGE_STATE_PENDING)
+            return;
+
+        priv->stage1_dispatcher_state = NM_DEVICE_STAGE_STATE_PENDING;
+        if (nm_dispatcher_call_device(NM_DISPATCHER_ACTION_PREPARE,
+                                      self,
+                                      NULL,
+                                      stage1_dispatcher_cb,
+                                      self,
+                                      &priv->dispatcher.call_id))
+            return;
+
+        /* Just proceed on errors */
+        priv->stage1_dispatcher_state = NM_DEVICE_STAGE_STATE_COMPLETED;
+    }
 
     if (priv->stage1_sriov_state != NM_DEVICE_STAGE_STATE_COMPLETED) {
         NMSettingSriov *s_sriov = NULL;
@@ -17530,7 +17561,8 @@ _cleanup_generic_pre(NMDevice *self, CleanupType cleanup_type)
 
     _cancel_activation(self);
 
-    priv->stage1_sriov_state = NM_DEVICE_STAGE_STATE_INIT;
+    priv->stage1_dispatcher_state = NM_DEVICE_STAGE_STATE_INIT;
+    priv->stage1_sriov_state      = NM_DEVICE_STAGE_STATE_INIT;
 
     if (cleanup_type != CLEANUP_TYPE_KEEP) {
         nm_manager_device_route_metric_clear(NM_MANAGER_GET, nm_device_get_ip_ifindex(self));

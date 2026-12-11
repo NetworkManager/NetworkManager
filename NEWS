@@ -57,6 +57,9 @@ Core:
   additional internal interfaces. On OVS-DPDK bridges, keeping the interface
   down avoids passing traffic through the kernel, which can degrade datapath
   performance and overload the OVS main thread.
+* Add a new "prepare" dispatcher event that is emitted when the device
+  enters the first stage of activation, before NetworkManager applies
+  any settings to the device.
 
 DHCP:
 * Fix a NULL pointer dereference in the internal DHCPv4 client that an
