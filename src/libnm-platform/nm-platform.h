@@ -2164,6 +2164,11 @@ void nm_platform_link_set_sriov_params_async(NMPlatform             *self,
 gboolean
 nm_platform_link_set_sriov_vfs(NMPlatform *self, int ifindex, const NMPlatformVF *const *vfs);
 gboolean nm_platform_link_clear_bridge_vlans(NMPlatform *self, int ifindex, gboolean on_controller);
+gboolean nm_platform_link_sync_bridge_vlans(NMPlatform                 *self,
+                                            int                         ifindex,
+                                            gboolean                    on_controller,
+                                            const NMPlatformBridgeVlan *vlans,
+                                            guint                       num_vlans);
 gboolean nm_platform_link_change_bridge_vlans(NMPlatform                 *self,
                                               int                         ifindex,
                                               gboolean                    on_controller,

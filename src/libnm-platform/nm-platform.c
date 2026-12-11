@@ -2152,6 +2152,151 @@ nm_platform_link_clear_bridge_vlans(NMPlatform *self, int ifindex, gboolean on_c
     return nm_platform_link_change_bridge_vlans(self, ifindex, on_controller, FALSE, &all, 1);
 }
 
+/* Per-VID state, used to compare the wanted VLANs with the current ones. */
+#define BRIDGE_VID_PRESENT  0x01
+#define BRIDGE_VID_UNTAGGED 0x02
+#define BRIDGE_VID_PVID     0x04
+#define BRIDGE_VID_UNKNOWN  0x08
+
+static void
+bridge_vlans_to_table(guint8 *table, const NMPlatformBridgeVlan *vlans, guint num_vlans)
+{
+    guint i;
+    guint vid;
+
+    for (i = 0; i < num_vlans; i++) {
+        for (vid = vlans[i].vid_start; vid <= vlans[i].vid_end; vid++) {
+            table[vid] = BRIDGE_VID_PRESENT | (vlans[i].untagged ? BRIDGE_VID_UNTAGGED : 0)
+                         | (vlans[i].pvid ? BRIDGE_VID_PVID : 0);
+        }
+    }
+}
+
+/* Append @vid, extending the last range when it ends right before @vid with the same flag. */
+static void
+bridge_vlans_append(GArray *vlans, guint16 vid, bool untagged)
+{
+    NMPlatformBridgeVlan *last;
+
+    if (vlans->len > 0) {
+        last = &nm_g_array_index(vlans, NMPlatformBridgeVlan, vlans->len - 1);
+        if (last->vid_end + 1 == vid && last->untagged == untagged) {
+            last->vid_end = vid;
+            return;
+        }
+    }
+
+    g_array_append_val(vlans,
+                       ((NMPlatformBridgeVlan) {
+                           .vid_start = vid,
+                           .vid_end   = vid,
+                           .untagged  = untagged,
+                       }));
+}
+
+/**
+ * nm_platform_link_sync_bridge_vlans:
+ * @self: platform instance
+ * @ifindex: the bridge or the bridge port
+ * @on_controller: %TRUE for the VLANs of a port, %FALSE for those of the bridge itself
+ * @vlans: the wanted VLANs, in any order
+ * @num_vlans: the number of elements of @vlans
+ *
+ * Change the VLANs of @ifindex to @vlans, writing only those that differ.
+ *
+ * Returns: %TRUE if the VLANs are now as wanted.
+ */
+gboolean
+nm_platform_link_sync_bridge_vlans(NMPlatform                 *self,
+                                   int                         ifindex,
+                                   gboolean                    on_controller,
+                                   const NMPlatformBridgeVlan *vlans,
+                                   guint                       num_vlans)
+{
+    gs_free NMPlatformBridgeVlan *current_vlans = NULL;
+    gs_unref_array GArray        *to_delete     = NULL;
+    gs_unref_array GArray        *to_add        = NULL;
+    guint                         num_current   = 0;
+    guint8                        desired[4095] = {};
+    guint8                        current[4095] = {};
+    guint16                       pvid          = 0;
+    gboolean                      success       = TRUE;
+    guint                         vid;
+
+    _CHECK_SELF(self, klass, FALSE);
+
+    g_return_val_if_fail(ifindex > 0, FALSE);
+    g_return_val_if_fail(num_vlans == 0 || vlans, FALSE);
+
+    bridge_vlans_to_table(desired, vlans, num_vlans);
+    if (nm_platform_link_get_bridge_vlans(self, ifindex, &current_vlans, &num_current)) {
+        bridge_vlans_to_table(current, current_vlans, num_current);
+    } else {
+        /* Without the current table, rewrite every wanted VLAN and delete all others. */
+        _LOG3D("link: can't read bridge VLANs, rewriting all of them");
+        memset(current, BRIDGE_VID_UNKNOWN, sizeof(current));
+    }
+
+    to_delete = g_array_new(FALSE, FALSE, sizeof(NMPlatformBridgeVlan));
+    to_add    = g_array_new(FALSE, FALSE, sizeof(NMPlatformBridgeVlan));
+
+    for (vid = 1; vid <= 4094; vid++) {
+        /* Skip unchanged VLANs, so they keep their per-VLAN settings. */
+        if (desired[vid] == current[vid])
+            continue;
+
+        if (!desired[vid])
+            bridge_vlans_append(to_delete, vid, FALSE);
+        else if (desired[vid] & BRIDGE_VID_PVID)
+            pvid = vid;
+        else
+            bridge_vlans_append(to_add, vid, desired[vid] & BRIDGE_VID_UNTAGGED);
+    }
+
+    if (pvid == 0 && to_delete->len == 0 && to_add->len == 0) {
+        _LOG3D("link: bridge VLANs didn't change");
+        return TRUE;
+    }
+
+    if (pvid > 0) {
+        const NMPlatformBridgeVlan vlan = {
+            .vid_start = pvid,
+            .vid_end   = pvid,
+            .untagged  = desired[pvid] & BRIDGE_VID_UNTAGGED,
+            .pvid      = TRUE,
+        };
+
+        /* Move the PVID first, because the kernel does it in one step and
+         * untagged traffic keeps flowing. */
+        if (!nm_platform_link_change_bridge_vlans(self, ifindex, on_controller, TRUE, &vlan, 1)) {
+            /* The table may be full, so try again once the deletion has made room. */
+            g_array_prepend_val(to_add, vlan);
+        }
+    }
+
+    /* Delete before adding, so that a small hardware VLAN table never has to hold both. */
+    if (to_delete->len > 0
+        && !nm_platform_link_change_bridge_vlans(
+            self,
+            ifindex,
+            on_controller,
+            FALSE,
+            &nm_g_array_index(to_delete, NMPlatformBridgeVlan, 0),
+            to_delete->len))
+        success = FALSE;
+
+    if (to_add->len > 0
+        && !nm_platform_link_change_bridge_vlans(self,
+                                                 ifindex,
+                                                 on_controller,
+                                                 TRUE,
+                                                 &nm_g_array_index(to_add, NMPlatformBridgeVlan, 0),
+                                                 to_add->len))
+        success = FALSE;
+
+    return success;
+}
+
 gboolean
 nm_platform_link_get_bridge_vlans(NMPlatform            *self,
                                   int                    ifindex,
