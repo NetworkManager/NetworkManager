@@ -635,6 +635,7 @@ dispatcher_done_cb(GObject *source, GAsyncResult *result, gpointer user_data)
 
 static const char *action_table[] = {
     [NM_DISPATCHER_ACTION_HOSTNAME]            = NMD_ACTION_HOSTNAME,
+    [NM_DISPATCHER_ACTION_PREPARE]             = NMD_ACTION_PREPARE,
     [NM_DISPATCHER_ACTION_PRE_UP]              = NMD_ACTION_PRE_UP,
     [NM_DISPATCHER_ACTION_UP]                  = NMD_ACTION_UP,
     [NM_DISPATCHER_ACTION_PRE_DOWN]            = NMD_ACTION_PRE_DOWN,

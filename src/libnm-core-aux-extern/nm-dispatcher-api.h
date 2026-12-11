@@ -22,6 +22,7 @@
 
 /* Actions */
 #define NMD_ACTION_HOSTNAME            "hostname"
+#define NMD_ACTION_PREPARE             "prepare"
 #define NMD_ACTION_PRE_UP              "pre-up"
 #define NMD_ACTION_UP                  "up"
 #define NMD_ACTION_PRE_DOWN            "pre-down"

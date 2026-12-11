@@ -64,8 +64,27 @@
       <literal>"none"</literal>. For <varname>connectivity-change</varname> and
       <varname>dns-change</varname> it is empty.
     </para>
+    <para>
+      The <varname>prepare</varname>, <varname>pre-up</varname> and
+      <varname>up</varname> actions are also emitted for assumed and external
+      connections, where the device is already configured. Script failures do
+      not prevent NetworkManager from proceeding with the activation. Reapplying
+      settings does not repeat these actions; it emits
+      <varname>reapply</varname> instead.
+    </para>
     <para>The actions are:</para>
     <variablelist class="dispatcher-options">
+      <varlistentry>
+        <term><varname>prepare</varname></term>
+        <listitem><para>The device is entering the preparation stage, the first
+        stage of activation, before NetworkManager applies any settings to the
+        device. IP and DHCP environment variables are not set at this stage.
+        Scripts acting on this event must be placed or symlinked into the
+        <filename>/etc/NetworkManager/dispatcher.d/prepare.d</filename> directory,
+        and NetworkManager will wait for script execution to complete before
+        proceeding with device configuration.
+        </para></listitem>
+      </varlistentry>
       <varlistentry>
         <term><varname>pre-up</varname></term>
         <listitem><para>The interface is connected to the network but is not
