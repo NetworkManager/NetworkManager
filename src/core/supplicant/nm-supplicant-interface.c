@@ -809,16 +809,16 @@ _bss_info_properties_changed(NMSupplicantInterface *self,
 static void
 _bss_info_get_all_cb(GVariant *result, GError *error, gpointer user_data)
 {
-    NMSupplicantBssInfo          *bss_info;
-    NMSupplicantInterface        *self;
-    NMSupplicantInterfacePrivate *priv;
-    gs_unref_variant GVariant    *properties = NULL;
+    NMSupplicantBssInfo                   *bss_info;
+    gs_unref_object NMSupplicantInterface *self = NULL;
+    NMSupplicantInterfacePrivate          *priv;
+    gs_unref_variant GVariant             *properties = NULL;
 
     if (nm_utils_error_is_cancelled(error))
         return;
 
     bss_info = user_data;
-    self     = bss_info->_self;
+    self     = NM_SUPPLICANT_INTERFACE(g_object_ref(bss_info->_self));
     priv     = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
 
     g_clear_object(&bss_info->_init_cancellable);
@@ -1015,16 +1015,16 @@ _peer_info_properties_changed(NMSupplicantInterface *self,
 static void
 _peer_info_get_all_cb(GVariant *result, GError *error, gpointer user_data)
 {
-    NMSupplicantPeerInfo         *peer_info;
-    NMSupplicantInterface        *self;
-    NMSupplicantInterfacePrivate *priv;
-    gs_unref_variant GVariant    *properties = NULL;
+    NMSupplicantPeerInfo                  *peer_info;
+    gs_unref_object NMSupplicantInterface *self = NULL;
+    NMSupplicantInterfacePrivate          *priv;
+    gs_unref_variant GVariant             *properties = NULL;
 
     if (nm_utils_error_is_cancelled(error))
         return;
 
     peer_info = user_data;
-    self      = peer_info->_self;
+    self      = NM_SUPPLICANT_INTERFACE(g_object_ref(peer_info->_self));
     priv      = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
 
     g_clear_object(&peer_info->_init_cancellable);
@@ -1552,9 +1552,9 @@ _p2p_group_properties_changed_cb(GDBusConnection *connection,
                                  GVariant        *parameters,
                                  gpointer         user_data)
 {
-    NMSupplicantInterface        *self               = NM_SUPPLICANT_INTERFACE(user_data);
-    NMSupplicantInterfacePrivate *priv               = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
-    gs_unref_variant GVariant    *changed_properties = NULL;
+    gs_unref_object NMSupplicantInterface *self = NM_SUPPLICANT_INTERFACE(g_object_ref(user_data));
+    NMSupplicantInterfacePrivate          *priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
+    gs_unref_variant GVariant             *changed_properties = NULL;
 
     if (priv->p2p_group_properties_cancellable)
         return;
@@ -1569,14 +1569,14 @@ _p2p_group_properties_changed_cb(GDBusConnection *connection,
 static void
 _p2p_group_properties_get_all_cb(GVariant *result, GError *error, gpointer user_data)
 {
-    NMSupplicantInterface        *self;
-    NMSupplicantInterfacePrivate *priv;
-    gs_unref_variant GVariant    *properties = NULL;
+    gs_unref_object NMSupplicantInterface *self = NULL;
+    NMSupplicantInterfacePrivate          *priv;
+    gs_unref_variant GVariant             *properties = NULL;
 
     if (nm_utils_error_is_cancelled(error))
         return;
 
-    self = NM_SUPPLICANT_INTERFACE(user_data);
+    self = NM_SUPPLICANT_INTERFACE(g_object_ref(user_data));
     priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
 
     g_object_freeze_notify(G_OBJECT(self));
@@ -3490,8 +3490,8 @@ _signal_cb(GDBusConnection *connection,
            GVariant        *parameters,
            gpointer         user_data)
 {
-    NMSupplicantInterface        *self = user_data;
-    NMSupplicantInterfacePrivate *priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
+    gs_unref_object NMSupplicantInterface *self = NM_SUPPLICANT_INTERFACE(g_object_ref(user_data));
+    NMSupplicantInterfacePrivate          *priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
 
     priv->starting_pending_count++;
     _signal_handle(self, signal_interface_name, signal_name, parameters);
