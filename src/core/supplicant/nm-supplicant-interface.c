@@ -3131,8 +3131,9 @@ _properties_changed(NMSupplicantInterface *self,
                     GVariant              *properties,
                     gboolean               initial)
 {
-    NMSupplicantInterfacePrivate *priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
-    gboolean                      is_main;
+    gs_unref_object NMSupplicantInterface *self_keep_alive = g_object_ref(self);
+    NMSupplicantInterfacePrivate          *priv = NM_SUPPLICANT_INTERFACE_GET_PRIVATE(self);
+    gboolean                               is_main;
 
     nm_assert(!properties || g_variant_is_of_type(properties, G_VARIANT_TYPE("a{sv}")));
 
