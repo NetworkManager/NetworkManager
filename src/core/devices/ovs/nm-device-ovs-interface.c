@@ -7,12 +7,15 @@
 
 #include "nm-device-ovs-interface.h"
 
+#include <linux/if.h>
+
 #include "nm-device-ovs-bridge.h"
 #include "nm-ovsdb.h"
 
 #include "devices/nm-device-private.h"
 #include "nm-active-connection.h"
 #include "nm-setting-connection.h"
+#include "nm-setting-link.h"
 #include "nm-setting-ovs-bridge.h"
 #include "nm-setting-ovs-interface.h"
 #include "nm-setting-ovs-port.h"
@@ -23,6 +26,13 @@
 #include "devices/nm-device-logging.h"
 
 /*****************************************************************************/
+
+typedef enum {
+    LINK_STATE_INIT,
+    LINK_STATE_WAITING,
+    LINK_STATE_READY,
+    LINK_STATE_FAILED,
+} LinkState;
 
 typedef struct {
     NMOvsdb *ovsdb;
@@ -40,8 +50,7 @@ typedef struct {
         /* Whether we have determined the cloned MAC */
         bool cloned_mac_evaluated : 1;
 
-        /* Whether we are waiting for the kernel link */
-        bool waiting : 1;
+        LinkState state;
     } wait_link;
 } NMDeviceOvsInterfacePrivate;
 
@@ -140,7 +149,47 @@ check_connection_compatible(NMDevice     *device,
 }
 
 static gboolean
-check_waiting_for_link(NMDevice *device, const char *from)
+configure_internal_link(NMDevice *device, int ifindex)
+{
+    NMDeviceOvsInterface *self     = NM_DEVICE_OVS_INTERFACE(device);
+    NMSettingLink        *s_link   = nm_device_get_applied_setting(device, NM_TYPE_SETTING_LINK);
+    NMPlatform           *platform = nm_device_get_platform(device);
+    gboolean              up;
+    int                   flags;
+
+    up = !s_link || nm_setting_link_get_admin_state(s_link) != NM_SETTING_LINK_ADMIN_STATE_DOWN;
+
+    /* OVS may create the link after stage 2. Apply link properties even
+     * when the link stays down. */
+    nm_device_link_properties_set(device, FALSE);
+    flags = nm_platform_link_get_ifi_flags(platform, ifindex, IFF_UP);
+    if (flags < 0) {
+        _LOGW(LOGD_DEVICE,
+              "ovs-wait-link: failed to get link flags: %s",
+              nm_strerror_native(-flags));
+        return FALSE;
+    }
+    if (!!(flags & IFF_UP) == up)
+        return TRUE;
+    if (up) {
+        if (!nm_device_bring_up(device)) {
+            _LOGW(LOGD_DEVICE, "ovs-wait-link: failed to bring the link up");
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    _LOGD(LOGD_DEVICE, "ovs-wait-link: taking the link down as requested by link.admin-state");
+    if (nm_platform_link_change_flags(platform, ifindex, IFF_UP, FALSE) < 0
+        || nm_platform_link_get_ifi_flags(platform, ifindex, IFF_UP) != 0) {
+        _LOGW(LOGD_DEVICE, "ovs-wait-link: failed to take the link down");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void
+update_wait_for_link_state(NMDevice *device, const char *from)
 {
     NMDeviceOvsInterface        *self     = NM_DEVICE_OVS_INTERFACE(device);
     NMDeviceOvsInterfacePrivate *priv     = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(self);
@@ -149,8 +198,8 @@ check_waiting_for_link(NMDevice *device, const char *from)
     int                          ip_ifindex;
     const char                  *reason = NULL;
 
-    if (!priv->wait_link.waiting)
-        return FALSE;
+    if (priv->wait_link.state == LINK_STATE_FAILED)
+        return;
 
     nm_assert(priv->wait_link.cloned_mac_evaluated);
     ip_ifindex = nm_device_get_ip_ifindex(device);
@@ -168,13 +217,22 @@ check_waiting_for_link(NMDevice *device, const char *from)
                                            pllink->l_address.len)) {
         reason = "cloned MAC address is not set yet";
     } else {
-        priv->wait_link.waiting = FALSE;
+        /* Ignore link-change callbacks while applying the settings. */
+        priv->wait_link.state = LINK_STATE_INIT;
+        if (configure_internal_link(device, ip_ifindex)) {
+            priv->wait_link.state = LINK_STATE_READY;
+            return;
+        }
+
+        priv->wait_link.state = LINK_STATE_FAILED;
+        nm_clear_g_signal_handler(platform, &priv->wait_link.tun_link_signal_id);
+        nm_clear_g_source_inst(&priv->wait_link.tun_link_idle_source);
+        nm_device_queue_state(device, NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_REASON_CONFIG_FAILED);
+        return;
     }
 
-    if (priv->wait_link.waiting)
-        _LOGT(LOGD_DEVICE, "ovs-wait-link(%s): not ready: %s", from, reason);
-
-    return priv->wait_link.waiting;
+    _LOGT(LOGD_DEVICE, "ovs-wait-link(%s): not ready: %s", from, reason);
+    priv->wait_link.state = LINK_STATE_WAITING;
 }
 
 static void
@@ -183,19 +241,17 @@ link_changed(NMDevice *device, const NMPlatformLink *pllink)
     NMDeviceOvsInterface        *self = NM_DEVICE_OVS_INTERFACE(device);
     NMDeviceOvsInterfacePrivate *priv = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(self);
 
-    if (!pllink || !priv->wait_link.waiting)
+    if (!pllink || priv->wait_link.state != LINK_STATE_WAITING)
         return;
 
     if (nm_device_get_state(device) != NM_DEVICE_STATE_IP_CONFIG)
         return;
 
-    if (check_waiting_for_link(device, "link-changed"))
+    update_wait_for_link_state(device, "link-changed");
+    if (priv->wait_link.state != LINK_STATE_READY)
         return;
 
     _LOGT(LOGD_CORE, "ovs-wait-link: link is ready after link changed event");
-
-    nm_device_link_properties_set(device, FALSE);
-    nm_device_bring_up(device);
 
     nm_device_devip_set_state(device, AF_INET, NM_DEVICE_IP_STATE_PENDING, NULL);
     nm_device_devip_set_state(device, AF_INET6, NM_DEVICE_IP_STATE_PENDING, NULL);
@@ -261,7 +317,8 @@ ready_for_ip_config(NMDevice *device, gboolean is_manual)
 {
     NMDeviceOvsInterfacePrivate *priv = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(device);
 
-    return nm_device_get_ip_ifindex(device) > 0 && !priv->wait_link.waiting;
+    return nm_device_get_ip_ifindex(device) > 0
+           && (priv->wait_link.state == LINK_STATE_READY || !_is_internal_interface(device));
 }
 
 static gboolean
@@ -271,6 +328,10 @@ _netdev_tun_link_cb_in_idle(gpointer user_data)
     NMDeviceOvsInterface        *self   = NM_DEVICE_OVS_INTERFACE(device);
     NMDeviceOvsInterfacePrivate *priv   = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(self);
 
+    nm_clear_g_source_inst(&priv->wait_link.tun_link_idle_source);
+    if (priv->wait_link.state != LINK_STATE_WAITING)
+        return G_SOURCE_REMOVE;
+
     if (nm_device_get_ip_ifindex(device) <= 0) {
         _LOGT(LOGD_CORE,
               "ovs-wait-link: setting ip-ifindex %d from tun link",
@@ -278,22 +339,17 @@ _netdev_tun_link_cb_in_idle(gpointer user_data)
         nm_device_set_ip_ifindex(device, priv->wait_link.tun_ifindex);
     }
 
-    if (check_waiting_for_link(device, "tun-link-changed")) {
-        nm_clear_g_source_inst(&priv->wait_link.tun_link_idle_source);
-        return G_SOURCE_CONTINUE;
-    }
+    update_wait_for_link_state(device, "tun-link-changed");
+    if (priv->wait_link.state != LINK_STATE_READY)
+        return G_SOURCE_REMOVE;
 
     _LOGT(LOGD_CORE, "ovs-wait-link: tun link is ready");
-    nm_device_link_properties_set(device, FALSE);
-    nm_device_bring_up(device);
 
     nm_device_devip_set_state(device, AF_INET, NM_DEVICE_IP_STATE_PENDING, NULL);
     nm_device_devip_set_state(device, AF_INET6, NM_DEVICE_IP_STATE_PENDING, NULL);
     nm_device_activate_schedule_stage3_ip_config(device, FALSE);
     nm_clear_g_signal_handler(nm_device_get_platform(device), &priv->wait_link.tun_link_signal_id);
-    nm_clear_g_source_inst(&priv->wait_link.tun_link_idle_source);
-
-    return G_SOURCE_CONTINUE;
+    return G_SOURCE_REMOVE;
 }
 
 static void
@@ -311,6 +367,8 @@ _netdev_tun_link_cb(NMPlatform     *platform,
     /* This is the handler for the link-changed platform events. It is triggered for all
      * link changes. Keep only the ones matching our device. */
     if (!NM_IN_SET(change_type, NM_PLATFORM_SIGNAL_ADDED, NM_PLATFORM_SIGNAL_CHANGED))
+        return;
+    if (priv->wait_link.state != LINK_STATE_WAITING)
         return;
     if (pllink->type != NM_LINK_TYPE_TUN || !nm_streq0(pllink->name, nm_device_get_iface(device)))
         return;
@@ -365,7 +423,7 @@ act_stage3_ip_config(NMDevice *device, int addr_family)
 {
     NMDeviceOvsInterface        *self = NM_DEVICE_OVS_INTERFACE(device);
     NMDeviceOvsInterfacePrivate *priv = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(self);
-    bool                         old_wait_link;
+    LinkState                    old_state;
 
     /*
      * When the ovs-interface device enters stage3, it becomes eligible to be attached to
@@ -419,9 +477,12 @@ act_stage3_ip_config(NMDevice *device, int addr_family)
         priv->wait_link.cloned_mac_evaluated = TRUE;
     }
 
-    old_wait_link           = priv->wait_link.waiting;
-    priv->wait_link.waiting = TRUE;
-    if (check_waiting_for_link(device, addr_family == AF_INET ? "stage3-ipv4" : "stage3-ipv6")) {
+    old_state = priv->wait_link.state;
+    update_wait_for_link_state(device, addr_family == AF_INET ? "stage3-ipv4" : "stage3-ipv6");
+    switch (priv->wait_link.state) {
+    case LINK_STATE_FAILED:
+        return;
+    case LINK_STATE_WAITING:
         nm_device_devip_set_state(device, addr_family, NM_DEVICE_IP_STATE_PENDING, NULL);
         if (nm_device_get_ip_ifindex(device) <= 0 && priv->wait_link.tun_link_signal_id == 0
             && priv->wait_link.tun_ifindex <= 0 && ovs_interface_is_netdev_datapath(self)) {
@@ -431,29 +492,25 @@ act_stage3_ip_config(NMDevice *device, int addr_family)
                                                                   self);
         }
         return;
+    case LINK_STATE_READY:
+        break;
+    default:
+        nm_assert_not_reached();
+        return;
     }
 
     _LOGT(LOGD_DEVICE,
           "ovs-wait-link: link is ready, IPv%c can proceed",
           nm_utils_addr_family_to_char(addr_family));
 
-    priv->wait_link.waiting = FALSE;
-    /*
-     * It is possible we detect the link is ready before link_changed event does. It could happen
-     * because another stage3_ip_config scheduled happened right after the link is ready.
-     * Therefore, if we learn on this function that we are not waiting for the link anymore,
-     * we schedule a sync. stage3_ip_config. Otherwise, it could happen that we proceed with
-     * IP configuration without the needed allocated resources like DHCP client.
-     */
-    if (old_wait_link) {
-        nm_device_bring_up(device);
+    /* Run the IP methods skipped while the link was not ready. */
+    if (old_state != LINK_STATE_READY) {
         nm_device_activate_schedule_stage3_ip_config(device, TRUE);
         return;
     }
     nm_clear_g_source_inst(&priv->wait_link.tun_link_idle_source);
     nm_clear_g_signal_handler(nm_device_get_platform(device), &priv->wait_link.tun_link_signal_id);
 
-    nm_device_link_properties_set(device, FALSE);
     nm_device_devip_set_state(device, addr_family, NM_DEVICE_IP_STATE_READY, NULL);
 }
 
@@ -470,7 +527,7 @@ deactivate(NMDevice *device)
     NMDeviceOvsInterfacePrivate *priv = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(self);
 
     priv->wait_link.tun_ifindex          = -1;
-    priv->wait_link.waiting              = FALSE;
+    priv->wait_link.state                = LINK_STATE_INIT;
     priv->wait_link.cloned_mac_evaluated = FALSE;
     nm_clear_g_free(&priv->wait_link.cloned_mac);
     nm_clear_g_signal_handler(nm_device_get_platform(device), &priv->wait_link.tun_link_signal_id);
@@ -596,7 +653,7 @@ deactivate_async(NMDevice                  *device,
         .callback_user_data = callback_user_data,
     };
 
-    if (!priv->wait_link.waiting
+    if (priv->wait_link.state != LINK_STATE_WAITING
         && !nm_platform_link_get_by_ifname(nm_device_get_platform(device),
                                            nm_device_get_iface(device))) {
         _LOGT(LOGD_CORE, "deactivate: link not present, proceeding");
@@ -605,7 +662,7 @@ deactivate_async(NMDevice                  *device,
         return;
     }
 
-    if (priv->wait_link.waiting) {
+    if (priv->wait_link.state == LINK_STATE_WAITING) {
         /* Here we have issued an INSERT and a DELETE command for the interface to ovsdb,
          * and must wait with a timeout. */
         data->link_timeout_id = g_timeout_add(6000, deactivate_link_timeout, data);
@@ -613,7 +670,7 @@ deactivate_async(NMDevice                  *device,
     } else
         _LOGT(LOGD_DEVICE, "deactivate: waiting for link to disappear");
 
-    priv->wait_link.waiting = FALSE;
+    priv->wait_link.state = LINK_STATE_INIT;
     data->cancelled_id =
         g_cancellable_connect(cancellable, G_CALLBACK(deactivate_cancelled_cb), data, NULL);
     data->link_changed_id = g_signal_connect(nm_device_get_platform(device),
@@ -688,7 +745,7 @@ dispose(GObject *object)
     NMDeviceOvsInterface        *self = NM_DEVICE_OVS_INTERFACE(object);
     NMDeviceOvsInterfacePrivate *priv = NM_DEVICE_OVS_INTERFACE_GET_PRIVATE(self);
 
-    nm_assert(!priv->wait_link.waiting);
+    nm_assert(priv->wait_link.state != LINK_STATE_WAITING);
     nm_assert(priv->wait_link.tun_link_signal_id == 0);
     nm_assert(!priv->wait_link.tun_link_idle_source);
 
@@ -718,7 +775,8 @@ nm_device_ovs_interface_class_init(NMDeviceOvsInterfaceClass *klass)
 
     device_class->connection_type_supported        = NM_SETTING_OVS_INTERFACE_SETTING_NAME;
     device_class->connection_type_check_compatible = NM_SETTING_OVS_INTERFACE_SETTING_NAME;
-    device_class->link_types = NM_DEVICE_DEFINE_LINK_TYPES(NM_LINK_TYPE_OPENVSWITCH);
+    device_class->link_types           = NM_DEVICE_DEFINE_LINK_TYPES(NM_LINK_TYPE_OPENVSWITCH);
+    device_class->stage3_controls_link = TRUE;
 
     device_class->can_auto_connect              = can_auto_connect;
     device_class->can_update_from_platform_link = can_update_from_platform_link;
