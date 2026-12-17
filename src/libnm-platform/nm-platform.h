@@ -1224,11 +1224,12 @@ typedef struct {
                                         gpointer                callback_data,
                                         GCancellable           *cancellable);
     gboolean (*link_set_sriov_vfs)(NMPlatform *self, int ifindex, const NMPlatformVF *const *vfs);
-    gboolean (*link_set_bridge_vlans)(NMPlatform                 *self,
-                                      int                         ifindex,
-                                      gboolean                    on_controller,
-                                      const NMPlatformBridgeVlan *vlans,
-                                      guint                       num_vlans);
+    gboolean (*link_change_bridge_vlans)(NMPlatform                 *self,
+                                         int                         ifindex,
+                                         gboolean                    on_controller,
+                                         NMPlatformBridgeVlanOp      op,
+                                         const NMPlatformBridgeVlan *vlans,
+                                         guint                       num_vlans);
     gboolean (*link_get_bridge_vlans)(NMPlatform            *self,
                                       int                    ifindex,
                                       NMPlatformBridgeVlan **out_vlans,
@@ -2130,11 +2131,18 @@ void nm_platform_link_set_sriov_params_async(NMPlatform             *self,
 
 gboolean
 nm_platform_link_set_sriov_vfs(NMPlatform *self, int ifindex, const NMPlatformVF *const *vfs);
-gboolean nm_platform_link_set_bridge_vlans(NMPlatform                 *self,
-                                           int                         ifindex,
-                                           gboolean                    on_controller,
-                                           const NMPlatformBridgeVlan *vlans,
-                                           guint                       num_vlans);
+gboolean nm_platform_link_clear_bridge_vlans(NMPlatform *self, int ifindex, gboolean on_controller);
+gboolean nm_platform_link_sync_bridge_vlans(NMPlatform                 *self,
+                                            int                         ifindex,
+                                            gboolean                    on_controller,
+                                            const NMPlatformBridgeVlan *vlans,
+                                            guint                       num_vlans);
+gboolean nm_platform_link_change_bridge_vlans(NMPlatform                 *self,
+                                              int                         ifindex,
+                                              gboolean                    on_controller,
+                                              NMPlatformBridgeVlanOp      op,
+                                              const NMPlatformBridgeVlan *vlans,
+                                              guint                       num_vlans);
 gboolean nm_platform_link_get_bridge_vlans(NMPlatform            *self,
                                            int                    ifindex,
                                            NMPlatformBridgeVlan **out_vlans,
