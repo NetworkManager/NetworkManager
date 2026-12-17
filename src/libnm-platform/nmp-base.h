@@ -45,6 +45,11 @@ typedef struct {
     bool    pvid : 1;
 } NMPlatformBridgeVlan;
 
+typedef enum {
+    NM_PLATFORM_BRIDGE_VLAN_OP_DELETE = 0,
+    NM_PLATFORM_BRIDGE_VLAN_OP_ADD    = 1,
+} NMPlatformBridgeVlanOp;
+
 /*****************************************************************************/
 
 typedef struct {
