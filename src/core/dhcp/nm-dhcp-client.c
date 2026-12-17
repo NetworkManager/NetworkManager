@@ -889,6 +889,9 @@ _nm_dhcp_client_notify(NMDhcpClient         *self,
 
     nm_l3_config_data_reset(&priv->l3cd_curr, priv->l3cd_next);
     priv->l3cfg_notify.wait_ipv6_dad = FALSE;
+    if (!IS_IPv4) {
+        nm_clear_g_source_inst(&priv->v6.dad_timeout_source);
+    }
 
     if (client_event_type == NM_DHCP_CLIENT_EVENT_TYPE_BOUND && priv->l3cd_curr
         && nm_l3_config_data_get_num_addresses(priv->l3cd_curr, priv->config.addr_family) > 0)
@@ -1257,6 +1260,7 @@ l3_cfg_notify_cb(NML3Cfg *l3cfg, const NML3ConfigNotifyData *notify_data, NMDhcp
             ipv6_tentative_addr_check(self, &tentative, NULL, NULL);
             if (tentative) {
                 priv->l3cfg_notify.wait_ipv6_dad = TRUE;
+                nm_clear_g_source_inst(&priv->v6.dad_timeout_source);
                 priv->v6.dad_timeout_source =
                     nm_g_timeout_add_seconds_source(30, ipv6_dad_timeout, self);
                 for (i = 0; i < tentative->len; i++) {
