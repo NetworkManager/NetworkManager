@@ -340,6 +340,8 @@ if enable_tests
         NetworkManager.full_path(),
         nm_pkgstatedir,
         nm_pkgrundir,
+        nm_pkgconfdir,
+        nm_pkglibdir,
         mode,
       ],
       depends: NetworkManager,

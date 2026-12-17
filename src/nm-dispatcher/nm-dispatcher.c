@@ -803,6 +803,19 @@ _find_scripts(Request *request, GHashTable *scripts, const char *base, const cha
     g_dir_close(dir);
 }
 
+static NMDispatcherAction
+string_to_action(const char *action)
+{
+    guint i;
+
+    for (i = 0; i < _NM_DISPATCHER_ACTION_NUM; i++) {
+        if (nm_streq(action, nm_dispatcher_action_strings[i]))
+            return (NMDispatcherAction) i;
+    }
+
+    return NM_DISPATCHER_ACTION_UNKNOWN;
+}
+
 static GSList *
 find_scripts(Request *request, const char *device_handler)
 {
@@ -810,6 +823,7 @@ find_scripts(Request *request, const char *device_handler)
     GSList                        *script_list = NULL;
     GHashTableIter                 iter;
     const char                    *subdir;
+    NMDispatcherAction             action;
     char                          *path;
     char                          *filename;
 
@@ -840,15 +854,8 @@ find_scripts(Request *request, const char *device_handler)
     /* Use a hash-table to deduplicate scripts with same name from /etc and /usr */
     scripts = g_hash_table_new_full(nm_str_hash, g_str_equal, g_free, g_free);
 
-    if (NM_IN_STRSET(request->action, NMD_ACTION_PREPARE))
-        subdir = "prepare.d";
-    else if (NM_IN_STRSET(request->action, NMD_ACTION_PRE_UP, NMD_ACTION_VPN_PRE_UP))
-        subdir = "pre-up.d";
-    else if (NM_IN_STRSET(request->action, NMD_ACTION_PRE_DOWN, NMD_ACTION_VPN_PRE_DOWN))
-        subdir = "pre-down.d";
-    else
-        subdir = NULL;
-
+    action = string_to_action(request->action);
+    subdir = action == NM_DISPATCHER_ACTION_UNKNOWN ? NULL : nm_dispatcher_action_subdirs[action];
     _find_scripts(request, scripts, NMLIBDIR, subdir);
     _find_scripts(request, scripts, NMCONFDIR, subdir);
 

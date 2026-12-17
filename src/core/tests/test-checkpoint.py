@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -375,7 +376,7 @@ def main():
     if probe.returncode:
         print(f"SKIP: isolated namespaces unavailable: {probe.stderr.strip()}")
         return 77
-    daemon_path, state_dir, run_dir, mode = sys.argv[1:]
+    daemon_path, state_dir, run_dir, conf_dir, lib_dir, mode = sys.argv[1:]
     source_root = Path(__file__).resolve().parents[3]
     build_root = Path(daemon_path).resolve().parents[2]
     # The daemon creates NMSTATEDIR and NMRUNDIR. When they are not on the
@@ -445,19 +446,59 @@ def main():
         "PYTHONOPTIMIZE",
     ):
         sandbox += ["--unsetenv", name]
-    return subprocess.run(
-        sandbox
-        + [
-            "dbus-run-session",
-            "--",
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--inside",
-            daemon_path,
-            mode,
-        ],
-        timeout=90,
-    ).returncode
+    # Provide a pre-down script to prevent the daemon from skipping dispatcher
+    # call
+    # Overlay both script dirs to prevent running scripts possibly installed on
+    # the host
+    with tempfile.TemporaryDirectory(prefix="nm-checkpoint-dispatcher-") as tmp:
+        config_scripts = Path(tmp) / "config"
+        library_scripts = Path(tmp) / "lib"
+        (config_scripts / "pre-down.d").mkdir(parents=True)
+        library_scripts.mkdir()
+        script = config_scripts / "pre-down.d" / "99-checkpoint-test"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        # Overlay nearest existing parent dirs of script dirs with writable
+        # tmpfs to allow mounting test script dirs under them
+        # Symlink/bind existing contents of these parents to overlays so that
+        # they remain acessible
+        # Process outer parents first
+        parents = set()
+        for base in (conf_dir, lib_dir):
+            destination = Path(base) / "dispatcher.d"
+            if not destination.exists():
+                parent = destination.parent
+                while not parent.exists():
+                    parent = parent.parent
+                parents.add(parent)
+        for parent in sorted(parents, key=lambda p: (len(p.parts), str(p))):
+            sandbox += ["--tmpfs", str(parent)]
+            for child in sorted(parent.iterdir()):
+                if child.is_symlink():
+                    sandbox += ["--symlink", os.readlink(child), str(child)]
+                else:
+                    sandbox += ["--ro-bind", str(child), str(child)]
+        sandbox += [
+            "--ro-bind",
+            str(library_scripts),
+            str(Path(lib_dir) / "dispatcher.d"),
+            "--ro-bind",
+            str(config_scripts),
+            str(Path(conf_dir) / "dispatcher.d"),
+        ]
+        return subprocess.run(
+            sandbox
+            + [
+                "dbus-run-session",
+                "--",
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--inside",
+                daemon_path,
+                mode,
+            ],
+            timeout=90,
+        ).returncode
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@
 
 #include "nm-dispatcher.h"
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include "libnm-glib-aux/nm-dbus-aux.h"
 #include "libnm-core-aux-extern/nm-dispatcher-api.h"
 #include "NetworkManagerUtils.h"
@@ -64,7 +67,7 @@ struct NMDispatcherCallId {
     GVariant            *action_params;
     gint64               start_at_msec;
     NMDispatcherAction   action;
-    guint                idle_id;
+    GSource             *idle_source;
     guint32              request_id;
     bool                 is_action2 : 1;
     char                 extra_strings[];
@@ -132,7 +135,8 @@ dispatcher_call_id_new(guint32              request_id,
     call_id->request_id    = request_id;
     call_id->callback      = callback;
     call_id->user_data     = user_data;
-    call_id->idle_id       = 0;
+    call_id->idle_source   = NULL;
+    call_id->action_params = NULL;
     call_id->is_action2    = TRUE;
 
     extra_strings = &call_id->extra_strings[0];
@@ -157,7 +161,7 @@ static void
 dispatcher_call_id_free(NMDispatcherCallId *call_id)
 {
     nm_clear_pointer(&call_id->action_params, g_variant_unref);
-    nm_clear_g_source(&call_id->idle_id);
+    nm_clear_g_source_inst(&call_id->idle_source);
     g_free(call_id);
 }
 
@@ -633,32 +637,25 @@ dispatcher_done_cb(GObject *source, GAsyncResult *result, gpointer user_data)
     dispatcher_call_id_free(call_id);
 }
 
-static const char *action_table[] = {
-    [NM_DISPATCHER_ACTION_HOSTNAME]            = NMD_ACTION_HOSTNAME,
-    [NM_DISPATCHER_ACTION_PREPARE]             = NMD_ACTION_PREPARE,
-    [NM_DISPATCHER_ACTION_PRE_UP]              = NMD_ACTION_PRE_UP,
-    [NM_DISPATCHER_ACTION_UP]                  = NMD_ACTION_UP,
-    [NM_DISPATCHER_ACTION_PRE_DOWN]            = NMD_ACTION_PRE_DOWN,
-    [NM_DISPATCHER_ACTION_DOWN]                = NMD_ACTION_DOWN,
-    [NM_DISPATCHER_ACTION_VPN_PRE_UP]          = NMD_ACTION_VPN_PRE_UP,
-    [NM_DISPATCHER_ACTION_VPN_UP]              = NMD_ACTION_VPN_UP,
-    [NM_DISPATCHER_ACTION_VPN_PRE_DOWN]        = NMD_ACTION_VPN_PRE_DOWN,
-    [NM_DISPATCHER_ACTION_VPN_DOWN]            = NMD_ACTION_VPN_DOWN,
-    [NM_DISPATCHER_ACTION_DHCP_CHANGE_4]       = NMD_ACTION_DHCP4_CHANGE,
-    [NM_DISPATCHER_ACTION_DHCP_CHANGE_6]       = NMD_ACTION_DHCP6_CHANGE,
-    [NM_DISPATCHER_ACTION_CONNECTIVITY_CHANGE] = NMD_ACTION_CONNECTIVITY_CHANGE,
-    [NM_DISPATCHER_ACTION_REAPPLY]             = NMD_ACTION_REAPPLY,
-    [NM_DISPATCHER_ACTION_DNS_CHANGE]          = NMD_ACTION_DNS_CHANGE,
-    [NM_DISPATCHER_ACTION_DEVICE_ADD]          = NMD_ACTION_DEVICE_ADD,
-    [NM_DISPATCHER_ACTION_DEVICE_DELETE]       = NMD_ACTION_DEVICE_DELETE,
-};
+static gboolean
+dispatcher_idle_cb(gpointer user_data)
+{
+    NMDispatcherCallId *call_id = user_data;
+
+    nm_clear_g_source_inst(&call_id->idle_source);
+    g_hash_table_remove(gl.requests, call_id);
+    if (call_id->callback)
+        ((NMDispatcherFunc) call_id->callback)(call_id, call_id->user_data);
+    dispatcher_call_id_free(call_id);
+    return G_SOURCE_REMOVE;
+}
 
 static const char *
 action_to_string(NMDispatcherAction action)
 {
-    if (G_UNLIKELY((gsize) action >= G_N_ELEMENTS(action_table)))
+    if (G_UNLIKELY((gsize) action >= _NM_DISPATCHER_ACTION_NUM))
         g_return_val_if_reached(NULL);
-    return action_table[(gsize) action];
+    return nm_dispatcher_action_strings[(gsize) action];
 }
 
 static GVariant *
@@ -781,6 +778,53 @@ build_call_parameters(NMDispatcherAction    action,
                          nm_logging_enabled(LOGL_DEBUG, LOGD_DISPATCH));
 }
 
+/* Light check to skip expensive dispatcher call if there are no script
+ * dirs or they contain no files
+ */
+static gboolean
+dispatcher_has_no_scripts(NMDispatcherAction action)
+{
+    const char *const bases[] = {NMLIBDIR, NMCONFDIR};
+    guint             i;
+
+    for (i = 0; i < G_N_ELEMENTS(bases); i++) {
+        gs_free char  *dirname = NULL;
+        DIR           *dir;
+        struct dirent *entry;
+        gboolean       has_scripts = FALSE;
+
+        dirname =
+            g_build_filename(bases[i], "dispatcher.d", nm_dispatcher_action_subdirs[action], NULL);
+        dir = opendir(dirname);
+        if (!dir) {
+            if (errno == ENOENT)
+                continue;
+            return FALSE;
+        }
+
+        for (;;) {
+            struct stat st;
+
+            errno = 0;
+            entry = readdir(dir);
+            if (!entry) {
+                has_scripts = errno != 0;
+                break;
+            }
+            if (NM_IN_STRSET(entry->d_name, ".", ".."))
+                continue;
+            if (fstatat(dirfd(dir), entry->d_name, &st, 0) != 0 || !S_ISDIR(st.st_mode)) {
+                has_scripts = TRUE;
+                break;
+            }
+        }
+        closedir(dir);
+        if (has_scripts)
+            return FALSE;
+    }
+    return TRUE;
+}
+
 static gboolean
 _dispatcher_call(NMDispatcherAction    action,
                  gboolean              blocking,
@@ -838,6 +882,24 @@ _dispatcher_call(NMDispatcherAction    action,
                vpn_iface ?: nm_device_get_iface(device),
                action_to_string(action),
                blocking ? " (blocking)" : (callback ? " (with callback)" : ""));
+    }
+
+    if (!action_is_device_handler(action) && dispatcher_has_no_scripts(action)) {
+        _LOG2D(request_id, log_ifname, log_con_uuid, "no dispatcher scripts, skipping call");
+        /* Preserve asynchronous completion and cancellation even if skipped */
+        if (!blocking && (callback || out_call_id)) {
+            call_id              = dispatcher_call_id_new(request_id,
+                                                          nm_utils_get_monotonic_timestamp_msec(),
+                                                          action,
+                                                          callback,
+                                                          user_data,
+                                                          log_ifname,
+                                                          log_con_uuid);
+            call_id->idle_source = nm_g_idle_add_source(dispatcher_idle_cb, call_id);
+            g_hash_table_add(gl.requests, call_id);
+            NM_SET_OUT(out_call_id, call_id);
+        }
+        return TRUE;
     }
 
     parameters_floating = build_call_parameters(action,
