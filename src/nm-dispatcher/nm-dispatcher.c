@@ -840,7 +840,9 @@ find_scripts(Request *request, const char *device_handler)
     /* Use a hash-table to deduplicate scripts with same name from /etc and /usr */
     scripts = g_hash_table_new_full(nm_str_hash, g_str_equal, g_free, g_free);
 
-    if (NM_IN_STRSET(request->action, NMD_ACTION_PRE_UP, NMD_ACTION_VPN_PRE_UP))
+    if (NM_IN_STRSET(request->action, NMD_ACTION_PREPARE))
+        subdir = "prepare.d";
+    else if (NM_IN_STRSET(request->action, NMD_ACTION_PRE_UP, NMD_ACTION_VPN_PRE_UP))
         subdir = "pre-up.d";
     else if (NM_IN_STRSET(request->action, NMD_ACTION_PRE_DOWN, NMD_ACTION_VPN_PRE_DOWN))
         subdir = "pre-down.d";
