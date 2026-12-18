@@ -19,6 +19,7 @@ Overview of changes since NetworkManager-1.58.1
   that a malicious or spoofed metadata server could trigger with an
   invalid IP address index.
 * Fix lax permissions on newly mirrored IWD profiles.
+* Fix multiple minor issues.
 
 ===============================================
 NetworkManager-1.58.1
