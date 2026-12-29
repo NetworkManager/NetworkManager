@@ -2090,10 +2090,6 @@
     <setting name="link"
              gtype="NMSettingLink"
              >
-        <property name="admin-state"
-                  dbus-type="i"
-                  gprop-type="gint"
-                  />
         <property name="gro-max-size"
                   dbus-type="x"
                   gprop-type="gint64"
@@ -2264,6 +2260,10 @@
     <setting name="ovs-interface"
              gtype="NMSettingOvsInterface"
              >
+        <property name="admin-state"
+                  dbus-type="i"
+                  gprop-type="gint"
+                  />
         <property name="ofport-request"
                   dbus-type="u"
                   gprop-type="guint"

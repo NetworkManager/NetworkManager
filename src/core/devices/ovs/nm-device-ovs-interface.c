@@ -15,7 +15,6 @@
 #include "devices/nm-device-private.h"
 #include "nm-active-connection.h"
 #include "nm-setting-connection.h"
-#include "nm-setting-link.h"
 #include "nm-setting-ovs-bridge.h"
 #include "nm-setting-ovs-interface.h"
 #include "nm-setting-ovs-port.h"
@@ -151,13 +150,14 @@ check_connection_compatible(NMDevice     *device,
 static gboolean
 configure_internal_link(NMDevice *device, int ifindex)
 {
-    NMDeviceOvsInterface *self     = NM_DEVICE_OVS_INTERFACE(device);
-    NMSettingLink        *s_link   = nm_device_get_applied_setting(device, NM_TYPE_SETTING_LINK);
-    NMPlatform           *platform = nm_device_get_platform(device);
-    gboolean              up;
-    int                   flags;
+    NMDeviceOvsInterface  *self = NM_DEVICE_OVS_INTERFACE(device);
+    NMSettingOvsInterface *s_ovs =
+        nm_device_get_applied_setting(device, NM_TYPE_SETTING_OVS_INTERFACE);
+    NMPlatform *platform = nm_device_get_platform(device);
+    gboolean    up;
+    int         flags;
 
-    up = !s_link || nm_setting_link_get_admin_state(s_link) != NM_SETTING_LINK_ADMIN_STATE_DOWN;
+    up = nm_setting_ovs_interface_get_admin_state(s_ovs) == NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP;
 
     /* OVS may create the link after stage 2. Apply link properties even
      * when the link stays down. */
@@ -179,7 +179,8 @@ configure_internal_link(NMDevice *device, int ifindex)
         return TRUE;
     }
 
-    _LOGD(LOGD_DEVICE, "ovs-wait-link: taking the link down as requested by link.admin-state");
+    _LOGD(LOGD_DEVICE,
+          "ovs-wait-link: taking the link down as requested by ovs-interface.admin-state");
     if (nm_platform_link_change_flags(platform, ifindex, IFF_UP, FALSE) < 0
         || nm_platform_link_get_ifi_flags(platform, ifindex, IFF_UP) != 0) {
         _LOGW(LOGD_DEVICE, "ovs-wait-link: failed to take the link down");
@@ -699,6 +700,12 @@ can_reapply_change(NMDevice   *device,
                    GError    **error)
 {
     NMDeviceClass *device_class = NM_DEVICE_CLASS(nm_device_ovs_interface_parent_class);
+
+    if (nm_streq(setting_name, NM_SETTING_OVS_INTERFACE_SETTING_NAME))
+        return nm_device_hash_check_invalid_keys(diffs,
+                                                 setting_name,
+                                                 error,
+                                                 NM_SETTING_OVS_INTERFACE_ADMIN_STATE);
 
     if (NM_IN_STRSET(setting_name,
                      NM_SETTING_OVS_EXTERNAL_IDS_SETTING_NAME,

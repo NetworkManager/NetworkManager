@@ -54,11 +54,9 @@ Core:
   may merge.
 * NetworkManager now requires Linux kernel 5.6 or newer. Older kernels
   may work with reduced functionality but are not supported.
-* Add "link.admin-state". The "down" value is currently supported only for
-  Open vSwitch internal interfaces: the bridge's local interface and any
-  additional internal interfaces. On OVS-DPDK bridges, keeping the interface
-  down avoids passing traffic through the kernel, which can degrade datapath
-  performance and overload the OVS main thread.
+* Add "ovs-interface.admin-state" to keep Open vSwitch internal interfaces
+  down while attached to their ports. This avoids unnecessary kernel
+  traffic on OVS-DPDK bridges.
 * Add a new "prepare" dispatcher event that is emitted when the device
   enters the first stage of activation, before NetworkManager applies
   any settings to the device.

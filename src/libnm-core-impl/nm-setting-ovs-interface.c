@@ -9,6 +9,8 @@
 
 #include "nm-connection-private.h"
 #include "nm-setting-connection.h"
+#include "nm-setting-ip4-config.h"
+#include "nm-setting-ip6-config.h"
 #include "nm-setting-private.h"
 
 /**
@@ -21,7 +23,7 @@
 
 /*****************************************************************************/
 
-NM_GOBJECT_PROPERTIES_DEFINE_BASE(PROP_TYPE, PROP_OFPORT_REQUEST, );
+NM_GOBJECT_PROPERTIES_DEFINE_BASE(PROP_TYPE, PROP_OFPORT_REQUEST, PROP_ADMIN_STATE, );
 
 /**
  * NMSettingOvsInterface:
@@ -33,6 +35,7 @@ struct _NMSettingOvsInterface {
 
     char   *type;
     guint32 ofport_request;
+    int     admin_state;
 };
 
 struct _NMSettingOvsInterfaceClass {
@@ -73,6 +76,23 @@ nm_setting_ovs_interface_get_ofport_request(NMSettingOvsInterface *self)
     g_return_val_if_fail(NM_IS_SETTING_OVS_INTERFACE(self), 0);
 
     return self->ofport_request;
+}
+
+/**
+ * nm_setting_ovs_interface_get_admin_state:
+ * @self: the #NMSettingOvsInterface
+ *
+ * Returns: the requested administrative state of the Linux interface
+ *
+ * Since: 1.60
+ **/
+NMSettingOvsInterfaceAdminState
+nm_setting_ovs_interface_get_admin_state(NMSettingOvsInterface *self)
+{
+    g_return_val_if_fail(NM_IS_SETTING_OVS_INTERFACE(self),
+                         NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP);
+
+    return self->admin_state;
 }
 
 /*****************************************************************************/
@@ -289,11 +309,69 @@ normalize:
     return TRUE;
 }
 
+static gboolean
+verify_admin_state(NMSettingOvsInterface *self,
+                   const char            *type,
+                   NMConnection          *connection,
+                   GError               **error)
+{
+    int IS_IPv4;
+
+    if (self->admin_state == NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP)
+        return TRUE;
+
+    if (self->admin_state != NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN
+        || (type && !nm_streq(type, "internal"))) {
+        g_set_error_literal(
+            error,
+            NM_CONNECTION_ERROR,
+            NM_CONNECTION_ERROR_INVALID_PROPERTY,
+            self->admin_state == NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN
+                ? _("\"down\" is only supported for Open vSwitch internal interfaces")
+                : _("invalid value"));
+        g_prefix_error(error,
+                       "%s.%s: ",
+                       NM_SETTING_OVS_INTERFACE_SETTING_NAME,
+                       NM_SETTING_OVS_INTERFACE_ADMIN_STATE);
+        return FALSE;
+    }
+
+    if (!connection)
+        return TRUE;
+
+    for (IS_IPv4 = 1; IS_IPv4 >= 0; IS_IPv4--) {
+        NMSettingIPConfig *s_ip =
+            nm_connection_get_setting_ip_config(connection, IS_IPv4 ? AF_INET : AF_INET6);
+        const char *disabled =
+            IS_IPv4 ? NM_SETTING_IP4_CONFIG_METHOD_DISABLED : NM_SETTING_IP6_CONFIG_METHOD_DISABLED;
+
+        if (s_ip && !nm_streq0(nm_setting_ip_config_get_method(s_ip), disabled)) {
+            g_set_error(error,
+                        NM_CONNECTION_ERROR,
+                        NM_CONNECTION_ERROR_INVALID_PROPERTY,
+                        _("method must be \"%s\" when %s.%s is \"down\""),
+                        disabled,
+                        NM_SETTING_OVS_INTERFACE_SETTING_NAME,
+                        NM_SETTING_OVS_INTERFACE_ADMIN_STATE);
+            g_prefix_error(error,
+                           "%s.%s: ",
+                           nm_setting_get_name(NM_SETTING(s_ip)),
+                           NM_SETTING_IP_CONFIG_METHOD);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 static int
 verify(NMSetting *setting, NMConnection *connection, GError **error)
 {
-    NMSettingOvsInterface *self  = NM_SETTING_OVS_INTERFACE(setting);
-    NMSettingConnection   *s_con = NULL;
+    NMSettingOvsInterface *self       = NM_SETTING_OVS_INTERFACE(setting);
+    NMSettingConnection   *s_con      = NULL;
+    gs_free_error GError  *type_error = NULL;
+    const char            *type;
+    int                    ret;
 
     if (connection) {
         const char *port_type;
@@ -339,13 +417,19 @@ verify(NMSetting *setting, NMConnection *connection, GError **error)
         }
     }
 
-    return _nm_setting_ovs_interface_verify_interface_type(self,
-                                                           self->type,
-                                                           connection,
-                                                           FALSE,
-                                                           NULL,
-                                                           NULL,
-                                                           error);
+    ret = _nm_setting_ovs_interface_verify_interface_type(self,
+                                                          self->type,
+                                                          connection,
+                                                          FALSE,
+                                                          NULL,
+                                                          &type,
+                                                          &type_error);
+    /* Check the inferred type before reporting a missing type as normalizable. */
+    if (ret != NM_SETTING_VERIFY_ERROR && !verify_admin_state(self, type, connection, error))
+        return FALSE;
+    if (type_error)
+        g_propagate_error(error, g_steal_pointer(&type_error));
+    return ret;
 }
 
 /*****************************************************************************/
@@ -417,6 +501,29 @@ nm_setting_ovs_interface_class_init(NMSettingOvsInterfaceClass *klass)
                                               NM_SETTING_PARAM_INFERRABLE,
                                               NMSettingOvsInterface,
                                               ofport_request);
+
+    /**
+     * NMSettingOvsInterface:admin-state:
+     *
+     * The administrative state of the Linux interface on activation or reapply.
+     * The default is %NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP.
+     *
+     * Only internal interfaces support %NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN.
+     * The interface stays attached to its OVS port. Both IP methods must be
+     * "disabled". Omitted IP settings default to "disabled".
+     *
+     * Since: 1.60
+     **/
+    _nm_setting_property_define_direct_enum(properties_override,
+                                            obj_properties,
+                                            NM_SETTING_OVS_INTERFACE_ADMIN_STATE,
+                                            PROP_ADMIN_STATE,
+                                            NM_TYPE_SETTING_OVS_INTERFACE_ADMIN_STATE,
+                                            NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP,
+                                            NM_SETTING_PARAM_NONE,
+                                            NULL,
+                                            NMSettingOvsInterface,
+                                            admin_state);
 
     g_object_class_install_properties(object_class, _PROPERTY_ENUMS_LAST, obj_properties);
 

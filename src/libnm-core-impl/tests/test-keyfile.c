@@ -845,7 +845,7 @@ test_bridge_vlans(void)
 }
 
 static void
-test_link_admin_state(gconstpointer user_data)
+test_ovs_interface_admin_state(gconstpointer user_data)
 {
     const char                   *state   = user_data;
     gs_free char                 *profile = g_strdup_printf("[connection]\n"
@@ -856,34 +856,39 @@ test_link_admin_state(gconstpointer user_data)
                                                             "port-type=ovs-port\n"
                                                             "[ovs-interface]\n"
                                                             "type=internal\n"
-                                                            "%s%s\n",
-                                                            state ? "[link]\nadmin-state=" : "",
+                                                            "%s%s\n"
+                                                            "[link]\n"
+                                                            "tx-queue-length=100\n",
+                                                            state ? "admin-state=" : "",
                                                             state ?: "");
     gs_unref_object NMConnection *con =
         nmtst_create_connection_from_keyfile(profile, "/test/local");
+    NMSettingOvsInterface          *s_ovs  = nm_connection_get_setting_ovs_interface(con);
     NMSettingLink                  *s_link = _nm_connection_get_setting(con, NM_TYPE_SETTING_LINK);
     nm_auto_unref_keyfile GKeyFile *saved  = _nm_keyfile_write(con, NULL, NULL);
-    gs_free char *saved_state       = g_key_file_get_string(saved, "link", "admin-state", NULL);
+    gs_free char *saved_state = g_key_file_get_string(saved, "ovs-interface", "admin-state", NULL);
     gs_unref_variant GVariant *dbus = nm_connection_to_dbus(con, NM_CONNECTION_SERIALIZE_ALL);
-    gs_unref_variant GVariant *dbus_link =
-        g_variant_lookup_value(dbus, NM_SETTING_LINK_SETTING_NAME, G_VARIANT_TYPE_VARDICT);
+    gs_unref_variant GVariant *dbus_ovs =
+        g_variant_lookup_value(dbus, NM_SETTING_OVS_INTERFACE_SETTING_NAME, G_VARIANT_TYPE_VARDICT);
     gboolean    down       = nm_streq0(state, "0");
     const char *method     = down ? "disabled" : "auto";
     gint32      dbus_state = -1;
 
+    g_assert_cmpint(nm_setting_link_get_tx_queue_length(s_link), ==, 100);
+    g_assert(!g_object_class_find_property(G_OBJECT_GET_CLASS(s_link), "admin-state"));
+
     /* Unset and "up" (1, the default) are not serialized. */
-    g_assert_cmpint(!!s_link, ==, !!state);
-    if (s_link)
-        g_assert_cmpint(nm_setting_link_get_admin_state(s_link),
-                        ==,
-                        down ? NM_SETTING_LINK_ADMIN_STATE_DOWN : NM_SETTING_LINK_ADMIN_STATE_UP);
+    g_assert_cmpint(nm_setting_ovs_interface_get_admin_state(s_ovs),
+                    ==,
+                    down ? NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN
+                         : NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP);
     g_assert_cmpstr(saved_state, ==, down ? "0" : NULL);
-    g_assert_cmpint(!!dbus_link, ==, !!state);
-    if (dbus_link)
-        g_assert_cmpint(g_variant_lookup(dbus_link, NM_SETTING_LINK_ADMIN_STATE, "i", &dbus_state),
-                        ==,
-                        down);
-    g_assert_cmpint(dbus_state, ==, down ? NM_SETTING_LINK_ADMIN_STATE_DOWN : -1);
+    g_assert(dbus_ovs);
+    g_assert_cmpint(
+        g_variant_lookup(dbus_ovs, NM_SETTING_OVS_INTERFACE_ADMIN_STATE, "i", &dbus_state),
+        ==,
+        down);
+    g_assert_cmpint(dbus_state, ==, down ? NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN : -1);
 
     /* Missing IP settings are normalized to "disabled" on a down link. */
     g_assert_cmpstr(nm_setting_ip_config_get_method(nm_connection_get_setting_ip4_config(con)),
@@ -927,20 +932,19 @@ test_link_admin_state(gconstpointer user_data)
 
         /* Values outside the enum are rejected. */
         NMTST_VARIANT_EDITOR(dict,
-                             NMTST_VARIANT_ADD_PROPERTY(NM_SETTING_LINK_SETTING_NAME,
-                                                        NM_SETTING_LINK_ADMIN_STATE,
+                             NMTST_VARIANT_ADD_PROPERTY(NM_SETTING_OVS_INTERFACE_SETTING_NAME,
+                                                        NM_SETTING_OVS_INTERFACE_ADMIN_STATE,
                                                         "i",
                                                         5););
         con2 = nm_simple_connection_new_from_dbus(dict, &error);
         g_assert(!con2);
         g_assert(error);
-        g_assert(
-            strstr(error->message, NM_SETTING_LINK_SETTING_NAME "." NM_SETTING_LINK_ADMIN_STATE));
+        g_assert(strstr(error->message, "ovs-interface.admin-state"));
     }
 }
 
 static void
-test_link_admin_state_restricted(void)
+test_ovs_interface_admin_state_restricted(void)
 {
 #define _PROFILE_HEADER \
     "[connection]\n"    \
@@ -950,7 +954,7 @@ test_link_admin_state_restricted(void)
     "controller=port0\n" \
     "port-type=ovs-port\n"
     enum {
-        REJECTED_BY_LINK,
+        REJECTED_BY_ADMIN_STATE,
         REJECTED_BY_OTHER,
         VALID,
     };
@@ -960,48 +964,55 @@ test_link_admin_state_restricted(void)
         int         expect;
     } cases[] = {
         {
-            .name    = "ethernet",
+            .name    = "ovs-system-inferred",
             .profile = _PROFILE_HEADER "type=ethernet\n"
-                                       "interface-name=eth0\n"
-                                       "[ipv4]\nmethod=disabled\n"
-                                       "[ipv6]\nmethod=disabled\n"
-                                       "[link]\nadmin-state=0\n",
+                                       "interface-name=eth0\n" _OVS_PORT "[ovs-interface]\n"
+                                       "admin-state=0\n",
         },
         {
             .name    = "ovs-system",
             .profile = _PROFILE_HEADER "type=ethernet\n"
                                        "interface-name=eth0\n" _OVS_PORT "[ovs-interface]\n"
                                        "type=system\n"
-                                       "[link]\nadmin-state=0\n",
+                                       "admin-state=0\n",
         },
         {
             .name    = "ovs-dpdk",
             .profile = _PROFILE_HEADER "type=ovs-interface\n"
                                        "interface-name=dpdk0\n" _OVS_PORT "[ovs-interface]\n"
                                        "type=dpdk\n"
-                                       "[ovs-dpdk]\ndevargs=0000:01:00.0\n"
-                                       "[link]\nadmin-state=0\n",
+                                       "admin-state=0\n"
+                                       "[ovs-dpdk]\ndevargs=0000:01:00.0\n",
         },
         {
-            /* ovs-interface.type is unset and inferred from the ovs-patch
-             * setting. It must be rejected before normalization sets it. */
+            .name    = "ovs-dpdk-inferred",
+            .profile = _PROFILE_HEADER "type=ovs-interface\n"
+                                       "interface-name=dpdk0\n" _OVS_PORT "[ovs-interface]\n"
+                                       "admin-state=0\n"
+                                       "[ovs-dpdk]\ndevargs=0000:01:00.0\n",
+        },
+        {
+            .name    = "ovs-patch",
+            .profile = _PROFILE_HEADER "type=ovs-interface\n"
+                                       "interface-name=patch0\n" _OVS_PORT "[ovs-interface]\n"
+                                       "type=patch\n"
+                                       "admin-state=0\n"
+                                       "[ovs-patch]\npeer=patch1\n",
+        },
+        {
             .name    = "ovs-patch-inferred",
             .profile = _PROFILE_HEADER "type=ovs-interface\n"
                                        "interface-name=patch0\n" _OVS_PORT "[ovs-interface]\n"
-                                       "[ovs-patch]\n"
-                                       "peer=patch1\n"
-                                       "[link]\nadmin-state=0\n",
+                                       "admin-state=0\n"
+                                       "[ovs-patch]\npeer=patch1\n",
         },
         {
-            /* Both ovs-patch and ovs-dpdk are present without [ovs-interface],
-             * so the OVS interface type cannot be determined. */
             .name    = "ovs-type-undeterminable",
             .profile = _PROFILE_HEADER "type=ovs-interface\n"
-                                       "interface-name=ovs0\n" _OVS_PORT "[ovs-patch]\n"
-                                       "peer=patch1\n"
-                                       "[ovs-dpdk]\n"
-                                       "devargs=0000:01:00.0\n"
-                                       "[link]\nadmin-state=0\n",
+                                       "interface-name=ovs0\n" _OVS_PORT "[ovs-interface]\n"
+                                       "admin-state=0\n"
+                                       "[ovs-patch]\npeer=patch1\n"
+                                       "[ovs-dpdk]\ndevargs=0000:01:00.0\n",
             .expect  = REJECTED_BY_OTHER,
         },
         {
@@ -1009,15 +1020,16 @@ test_link_admin_state_restricted(void)
             .name    = "ovs-internal-inferred",
             .profile = _PROFILE_HEADER "type=ovs-interface\n"
                                        "interface-name=br0\n" _OVS_PORT "[ovs-interface]\n"
-                                       "[link]\nadmin-state=0\n",
+                                       "admin-state=0\n",
             .expect  = VALID,
         },
         {
             /* Only "down" is restricted. */
-            .name    = "ethernet-up",
+            .name    = "ovs-system-up",
             .profile = _PROFILE_HEADER "type=ethernet\n"
-                                       "interface-name=eth0\n"
-                                       "[link]\nadmin-state=1\n",
+                                       "interface-name=eth0\n" _OVS_PORT "[ovs-interface]\n"
+                                       "type=system\n"
+                                       "admin-state=1\n",
             .expect  = VALID,
         },
     };
@@ -1037,11 +1049,9 @@ test_link_admin_state_restricted(void)
         con = nm_keyfile_read(keyfile, "/test", NM_KEYFILE_HANDLER_FLAGS_NONE, NULL, NULL, &error);
         nmtst_assert_success(con, error);
 
-        if (cases[i].expect == REJECTED_BY_LINK) {
+        if (cases[i].expect == REJECTED_BY_ADMIN_STATE) {
             g_assert(!nm_connection_verify(con, &error));
-            g_assert(g_str_has_prefix(error->message,
-                                      NM_SETTING_LINK_SETTING_NAME "." NM_SETTING_LINK_ADMIN_STATE
-                                                                   ": "));
+            g_assert(g_str_has_prefix(error->message, "ovs-interface.admin-state: "));
             nmtst_assert_connection_unnormalizable(con,
                                                    NM_CONNECTION_ERROR,
                                                    NM_CONNECTION_ERROR_INVALID_PROPERTY);
@@ -1050,9 +1060,7 @@ test_link_admin_state_restricted(void)
         if (cases[i].expect == REJECTED_BY_OTHER) {
             g_assert(!nm_connection_verify(con, &error));
             g_test_message("rejected with: %s", error->message);
-            g_assert(!g_str_has_prefix(error->message,
-                                       NM_SETTING_LINK_SETTING_NAME "." NM_SETTING_LINK_ADMIN_STATE
-                                                                    ": "));
+            g_assert(!g_str_has_prefix(error->message, "ovs-interface.admin-state: "));
             continue;
         }
 
@@ -1231,10 +1239,17 @@ main(int argc, char **argv)
     g_test_add_func("/core/keyfile/test_vpn/1", test_vpn_1);
     g_test_add_func("/core/keyfile/bridge/vlans", test_bridge_vlans);
     g_test_add_func("/core/keyfile/bridge-port/vlans", test_bridge_port_vlans);
-    g_test_add_data_func("/core/keyfile/link/admin-state/unset", NULL, test_link_admin_state);
-    g_test_add_data_func("/core/keyfile/link/admin-state/up", "1", test_link_admin_state);
-    g_test_add_data_func("/core/keyfile/link/admin-state/down", "0", test_link_admin_state);
-    g_test_add_func("/core/keyfile/link/admin-state/restricted", test_link_admin_state_restricted);
+    g_test_add_data_func("/core/keyfile/ovs-interface/admin-state/unset",
+                         NULL,
+                         test_ovs_interface_admin_state);
+    g_test_add_data_func("/core/keyfile/ovs-interface/admin-state/up",
+                         "1",
+                         test_ovs_interface_admin_state);
+    g_test_add_data_func("/core/keyfile/ovs-interface/admin-state/down",
+                         "0",
+                         test_ovs_interface_admin_state);
+    g_test_add_func("/core/keyfile/ovs-interface/admin-state/restricted",
+                    test_ovs_interface_admin_state_restricted);
     g_test_add_func("/core/keyfile/invalid-option", test_invalid_option);
 
     return g_test_run();

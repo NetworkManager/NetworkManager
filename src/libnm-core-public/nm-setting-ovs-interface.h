@@ -34,6 +34,22 @@ G_BEGIN_DECLS
 
 #define NM_SETTING_OVS_INTERFACE_OFPORT_REQUEST "ofport-request"
 
+#define NM_SETTING_OVS_INTERFACE_ADMIN_STATE "admin-state"
+
+/**
+ * NMSettingOvsInterfaceAdminState:
+ * @NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN: keep the Linux interface down
+ * @NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP: bring the Linux interface up (the default)
+ *
+ * Administrative state of an Open vSwitch internal interface.
+ *
+ * Since: 1.60
+ */
+typedef enum {
+    NM_SETTING_OVS_INTERFACE_ADMIN_STATE_DOWN = 0,
+    NM_SETTING_OVS_INTERFACE_ADMIN_STATE_UP   = 1,
+} NMSettingOvsInterfaceAdminState;
+
 typedef struct _NMSettingOvsInterfaceClass NMSettingOvsInterfaceClass;
 
 NM_AVAILABLE_IN_1_10
@@ -46,6 +62,10 @@ const char *nm_setting_ovs_interface_get_interface_type(NMSettingOvsInterface *s
 
 NM_AVAILABLE_IN_1_42
 guint32 nm_setting_ovs_interface_get_ofport_request(NMSettingOvsInterface *self);
+
+NM_AVAILABLE_IN_1_60
+NMSettingOvsInterfaceAdminState
+nm_setting_ovs_interface_get_admin_state(NMSettingOvsInterface *self);
 
 G_END_DECLS
 
